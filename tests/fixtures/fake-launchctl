@@ -1,0 +1,21 @@
+#!/bin/sh
+
+set -u
+
+STATE_FILE="${FAKE_LAUNCHCTL_STATE:?FAKE_LAUNCHCTL_STATE is required}"
+action="${1:-}"
+
+case "$action" in
+    print)
+        [ -e "$STATE_FILE" ]
+        ;;
+    bootstrap|kickstart)
+        : > "$STATE_FILE"
+        ;;
+    bootout)
+        rm -f "$STATE_FILE"
+        ;;
+    *)
+        exit 2
+        ;;
+esac

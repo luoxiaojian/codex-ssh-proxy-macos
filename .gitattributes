@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.sh text eol=lf
+scripts/codex-proxies text eol=lf
+tests/fixtures/* text eol=lf

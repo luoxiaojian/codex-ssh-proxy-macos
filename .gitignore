@@ -1,0 +1,8 @@
+.DS_Store
+*.log
+*.pem
+*.key
+*.sock
+.env
+config/settings.conf
+config/servers.conf

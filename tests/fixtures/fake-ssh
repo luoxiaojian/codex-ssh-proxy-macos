@@ -1,0 +1,97 @@
+#!/bin/sh
+
+set -u
+
+STATE_DIR="${FAKE_SSH_STATE_DIR:?FAKE_SSH_STATE_DIR is required}"
+mkdir -p "$STATE_DIR"
+
+if [ -n "${FAKE_SSH_LOG:-}" ]; then
+    printf '%s\n' "$*" >> "$FAKE_SSH_LOG"
+fi
+
+mode="command"
+socket=""
+operation=""
+server=""
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -G)
+            mode="render"
+            shift
+            ;;
+        -M)
+            mode="master"
+            shift
+            ;;
+        -S)
+            socket="$2"
+            shift 2
+            ;;
+        -O)
+            operation="$2"
+            shift 2
+            ;;
+        -o|-R|-L|-D|-p|-i|-J)
+            shift 2
+            ;;
+        -fN|-N|-n|-T|-q)
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            shift
+            ;;
+        *)
+            server="$1"
+            shift
+            break
+            ;;
+    esac
+done
+
+case "$mode:$operation" in
+    render:)
+        [ "$server" != "missing" ] || exit 1
+        echo "hostname example.invalid"
+        echo "user developer"
+        if [ "${FAKE_SSH_FORWARD_ALIAS:-}" = "$server" ]; then
+            echo "remoteforward 127.0.0.1:9000 [::1]:9000"
+        fi
+        exit 0
+        ;;
+    command:check)
+        [ -n "$socket" ] && [ -e "$socket" ]
+        exit $?
+        ;;
+    command:exit)
+        [ -n "$socket" ] || exit 1
+        rm -f "$socket"
+        exit 0
+        ;;
+esac
+
+if [ "$mode" = "master" ]; then
+    [ -n "$socket" ] || exit 1
+    mkdir -p "$(dirname "$socket")"
+    : > "$socket"
+    exit 0
+fi
+
+case "${1:-}" in
+    *'sh -s --'*)
+        if [ "${FAKE_SSH_TEST_FAIL_ALIAS:-}" = "$server" ]; then
+            cat >/dev/null
+            exit 10
+        fi
+        payload=$(cat)
+        case "$payload" in
+            *CODEX_PROXY_HTTP*) echo "CODEX_PROXY_HTTP=401" ;;
+        esac
+        ;;
+esac
+
+exit 0

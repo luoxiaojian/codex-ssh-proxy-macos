@@ -1,0 +1,656 @@
+#!/bin/sh
+
+set -u
+umask 077
+
+PROGRAM="${0##*/}"
+CONFIG_DIR="${CODEX_PROXIES_CONFIG_DIR:-$HOME/.config/codex-proxies}"
+SETTINGS_FILE="${CODEX_PROXIES_SETTINGS_FILE:-$CONFIG_DIR/settings.conf}"
+SERVERS_FILE="${CODEX_PROXIES_SERVERS_FILE:-$CONFIG_DIR/servers.conf}"
+STATE_DIR="${CODEX_PROXIES_STATE_DIR:-/tmp/codex-proxies-$(/usr/bin/id -u)}"
+PLIST_PATH="${CODEX_PROXIES_PLIST_PATH:-$HOME/Library/LaunchAgents/io.github.codex-ssh-proxy.plist}"
+SERVICE_LABEL="io.github.codex-ssh-proxy"
+
+SSH_BIN="${CODEX_PROXIES_SSH_BIN:-/usr/bin/ssh}"
+CURL_BIN="${CODEX_PROXIES_CURL_BIN:-/usr/bin/curl}"
+AWK_BIN="${CODEX_PROXIES_AWK_BIN:-/usr/bin/awk}"
+SED_BIN="${CODEX_PROXIES_SED_BIN:-/usr/bin/sed}"
+LAUNCHCTL_BIN="${CODEX_PROXIES_LAUNCHCTL_BIN:-/bin/launchctl}"
+
+LOCAL_PROXY_HOST="::1"
+LOCAL_PROXY_PORT="7890"
+REMOTE_PROXY_PORT="17890"
+CONNECT_TIMEOUT="10"
+SERVER_ALIVE_INTERVAL="50"
+SERVER_ALIVE_COUNT_MAX="3"
+TEST_URL="https://api.openai.com/v1/models"
+
+SERVER_LIST=""
+LOCK_DIR="$STATE_DIR/operation.lock"
+LOCK_HELD=0
+
+say() {
+    /bin/echo "$*"
+}
+
+warn() {
+    /bin/echo "$PROGRAM: $*" >&2
+}
+
+die() {
+    warn "$*"
+    exit 1
+}
+
+usage() {
+    /bin/cat <<'EOF'
+Usage:
+  codex-proxies add SSH_ALIAS
+  codex-proxies remove SSH_ALIAS
+  codex-proxies start [SSH_ALIAS ...]
+  codex-proxies stop [SSH_ALIAS ...]
+  codex-proxies restart [SSH_ALIAS ...]
+  codex-proxies status [SSH_ALIAS ...]
+  codex-proxies test [SSH_ALIAS ...]
+  codex-proxies doctor [SSH_ALIAS ...]
+  codex-proxies ensure
+  codex-proxies pause
+  codex-proxies resume
+
+The SSH aliases are read from ~/.config/codex-proxies/servers.conf.
+EOF
+}
+
+validate_port() {
+    name="$1"
+    value="$2"
+
+    case "$value" in
+        ''|*[!0-9]*) die "$name must be an integer" ;;
+    esac
+
+    if [ "$value" -lt 1 ] || [ "$value" -gt 65535 ]; then
+        die "$name must be between 1 and 65535"
+    fi
+}
+
+validate_local_host() {
+    case "$LOCAL_PROXY_HOST" in
+        ''|*[!A-Za-z0-9._:-]*)
+            die "LOCAL_PROXY_HOST contains unsupported characters"
+            ;;
+    esac
+}
+
+validate_alias() {
+    alias_name="$1"
+
+    case "$alias_name" in
+        ''|-*|*[!A-Za-z0-9._-]*)
+            die "invalid SSH alias: $alias_name"
+            ;;
+    esac
+
+    if [ "${#alias_name}" -gt 48 ]; then
+        die "SSH alias is too long (maximum 48 characters): $alias_name"
+    fi
+}
+
+load_settings() {
+    if [ ! -f "$SETTINGS_FILE" ]; then
+        die "settings file not found: $SETTINGS_FILE (run scripts/install.sh first)"
+    fi
+
+    while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+        line=$(printf '%s\n' "$raw_line" | "$SED_BIN" 's/^[[:space:]]*//; s/[[:space:]]*$//')
+
+        case "$line" in
+            ''|'#'*) continue ;;
+        esac
+
+        case "$line" in
+            *=*) ;;
+            *) die "invalid settings line: $raw_line" ;;
+        esac
+
+        key=${line%%=*}
+        value=${line#*=}
+
+        case "$key" in
+            LOCAL_PROXY_HOST) LOCAL_PROXY_HOST="$value" ;;
+            LOCAL_PROXY_PORT) LOCAL_PROXY_PORT="$value" ;;
+            REMOTE_PROXY_PORT) REMOTE_PROXY_PORT="$value" ;;
+            CONNECT_TIMEOUT) CONNECT_TIMEOUT="$value" ;;
+            SERVER_ALIVE_INTERVAL) SERVER_ALIVE_INTERVAL="$value" ;;
+            SERVER_ALIVE_COUNT_MAX) SERVER_ALIVE_COUNT_MAX="$value" ;;
+            *) die "unknown setting: $key" ;;
+        esac
+    done < "$SETTINGS_FILE"
+
+    validate_local_host
+    validate_port LOCAL_PROXY_PORT "$LOCAL_PROXY_PORT"
+    validate_port REMOTE_PROXY_PORT "$REMOTE_PROXY_PORT"
+    validate_port CONNECT_TIMEOUT "$CONNECT_TIMEOUT"
+    validate_port SERVER_ALIVE_INTERVAL "$SERVER_ALIVE_INTERVAL"
+    validate_port SERVER_ALIVE_COUNT_MAX "$SERVER_ALIVE_COUNT_MAX"
+}
+
+prepare_state_dir() {
+    /bin/mkdir -p "$STATE_DIR"
+    /bin/chmod 700 "$STATE_DIR"
+}
+
+release_lock() {
+    if [ "$LOCK_HELD" -eq 1 ]; then
+        /bin/rm -f "$LOCK_DIR/pid"
+        /bin/rmdir "$LOCK_DIR" >/dev/null 2>&1 || true
+        LOCK_HELD=0
+    fi
+}
+
+acquire_lock() {
+    attempts=0
+
+    while ! /bin/mkdir "$LOCK_DIR" 2>/dev/null; do
+        owner=""
+        if [ -r "$LOCK_DIR/pid" ]; then
+            owner=$(/bin/cat "$LOCK_DIR/pid" 2>/dev/null || true)
+        fi
+
+        case "$owner" in
+            ''|*[!0-9]*) owner="" ;;
+        esac
+
+        if [ -z "$owner" ]; then
+            attempts=$((attempts + 1))
+            if [ "$attempts" -lt 3 ]; then
+                /bin/sleep 1
+                continue
+            fi
+            /bin/rm -f "$LOCK_DIR/pid"
+            if ! /bin/rmdir "$LOCK_DIR" >/dev/null 2>&1; then
+                die "cannot recover stale lock: $LOCK_DIR"
+            fi
+            continue
+        fi
+
+        if ! kill -0 "$owner" 2>/dev/null; then
+            /bin/rm -f "$LOCK_DIR/pid"
+            if ! /bin/rmdir "$LOCK_DIR" >/dev/null 2>&1; then
+                die "cannot recover stale lock: $LOCK_DIR"
+            fi
+            continue
+        fi
+
+        attempts=$((attempts + 1))
+        if [ "$attempts" -ge 10 ]; then
+            die "another codex-proxies process is still running (PID $owner)"
+        fi
+        /bin/sleep 1
+    done
+
+    printf '%s\n' "$$" > "$LOCK_DIR/pid"
+    LOCK_HELD=1
+    trap release_lock 0
+    trap 'release_lock; exit 130' HUP INT TERM
+}
+
+load_servers() {
+    if [ ! -f "$SERVERS_FILE" ]; then
+        die "servers file not found: $SERVERS_FILE (run scripts/install.sh first)"
+    fi
+
+    SERVER_LIST=$("$AWK_BIN" '
+        {
+            sub(/\r$/, "")
+            sub(/[ \t]*#.*/, "")
+            gsub(/^[ \t]+|[ \t]+$/, "")
+            if (length($0) > 0) print $0
+        }
+    ' "$SERVERS_FILE")
+
+    seen=""
+    for server in $SERVER_LIST; do
+        validate_alias "$server"
+        case " $seen " in
+            *" $server "*) die "duplicate SSH alias in $SERVERS_FILE: $server" ;;
+        esac
+        seen="$seen $server"
+    done
+}
+
+is_configured() {
+    wanted="$1"
+    for configured in $SERVER_LIST; do
+        if [ "$configured" = "$wanted" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+socket_for() {
+    printf '%s/%s.sock\n' "$STATE_DIR" "$1"
+}
+
+proxy_url() {
+    case "$LOCAL_PROXY_HOST" in
+        *:*) printf 'http://[%s]:%s\n' "$LOCAL_PROXY_HOST" "$LOCAL_PROXY_PORT" ;;
+        *) printf 'http://%s:%s\n' "$LOCAL_PROXY_HOST" "$LOCAL_PROXY_PORT" ;;
+    esac
+}
+
+forward_spec() {
+    case "$LOCAL_PROXY_HOST" in
+        *:*) target="[$LOCAL_PROXY_HOST]" ;;
+        *) target="$LOCAL_PROXY_HOST" ;;
+    esac
+    printf '127.0.0.1:%s:%s:%s\n' "$REMOTE_PROXY_PORT" "$target" "$LOCAL_PROXY_PORT"
+}
+
+assert_clean_ssh_alias() {
+    server="$1"
+
+    if ! rendered=$("$SSH_BIN" -G "$server" 2>/dev/null); then
+        warn "$server: OpenSSH could not resolve this alias"
+        return 1
+    fi
+
+    if printf '%s\n' "$rendered" | "$AWK_BIN" '
+        $1 == "localforward" || $1 == "remoteforward" || $1 == "dynamicforward" {
+            found = 1
+        }
+        END { exit(found ? 0 : 1) }
+    '; then
+        warn "$server: SSH alias already contains forwarding; remove it before using this tool"
+        return 1
+    fi
+
+    return 0
+}
+
+is_running() {
+    server="$1"
+    socket=$(socket_for "$server")
+    "$SSH_BIN" -S "$socket" -O check "$server" >/dev/null 2>&1
+}
+
+start_one() {
+    server="$1"
+    socket=$(socket_for "$server")
+
+    if is_running "$server"; then
+        say "$server: running"
+        return 0
+    fi
+
+    if ! assert_clean_ssh_alias "$server"; then
+        return 1
+    fi
+
+    # A dead SSH master can leave a stale Unix-domain socket behind.
+    /bin/rm -f "$socket"
+
+    if "$SSH_BIN" \
+        -M \
+        -S "$socket" \
+        -fN \
+        -o BatchMode=yes \
+        -o ConnectTimeout="$CONNECT_TIMEOUT" \
+        -o ServerAliveInterval="$SERVER_ALIVE_INTERVAL" \
+        -o ServerAliveCountMax="$SERVER_ALIVE_COUNT_MAX" \
+        -o ExitOnForwardFailure=yes \
+        -o ControlPersist=yes \
+        -o RequestTTY=no \
+        -R "$(forward_spec)" \
+        "$server"; then
+        say "$server: started (remote 127.0.0.1:$REMOTE_PROXY_PORT -> local $(proxy_url))"
+        return 0
+    fi
+
+    warn "$server: failed to start"
+    return 1
+}
+
+stop_one() {
+    server="$1"
+    socket=$(socket_for "$server")
+
+    if ! is_running "$server"; then
+        say "$server: stopped"
+        return 0
+    fi
+
+    if "$SSH_BIN" -S "$socket" -O exit "$server" >/dev/null 2>&1; then
+        say "$server: stopped"
+        return 0
+    fi
+
+    warn "$server: failed to stop"
+    return 1
+}
+
+status_one() {
+    server="$1"
+    if is_running "$server"; then
+        say "$server: running"
+        return 0
+    fi
+    say "$server: stopped"
+    return 1
+}
+
+test_one() {
+    server="$1"
+    output_file="$STATE_DIR/test-$server-$$.out"
+
+    if ! is_running "$server"; then
+        warn "$server: tunnel is not running"
+        return 1
+    fi
+
+    remote_script='port=$1
+if [ -r "$HOME/.codex/mac-ca.pem" ]; then
+    code=$(curl -sS --max-time 15 \
+        --proxy "http://127.0.0.1:$port" \
+        --cacert "$HOME/.codex/mac-ca.pem" \
+        -o /dev/null -w "%{http_code}" \
+        https://api.openai.com/v1/models) || exit 10
+else
+    code=$(curl -sS --max-time 15 \
+        --proxy "http://127.0.0.1:$port" \
+        -o /dev/null -w "%{http_code}" \
+        https://api.openai.com/v1/models) || exit 10
+fi
+printf "CODEX_PROXY_HTTP=%s\n" "$code"'
+
+    if ! printf '%s\n' "$remote_script" | "$SSH_BIN" \
+        -o BatchMode=yes \
+        -o ClearAllForwardings=yes \
+        -o ConnectTimeout="$CONNECT_TIMEOUT" \
+        "$server" "sh -s -- $REMOTE_PROXY_PORT" > "$output_file"; then
+        /bin/rm -f "$output_file"
+        warn "$server: proxy test failed"
+        return 1
+    fi
+
+    code=$("$AWK_BIN" -F= '$1 == "CODEX_PROXY_HTTP" { value = $2 } END { print value }' "$output_file")
+    /bin/rm -f "$output_file"
+
+    case "$code" in
+        407)
+            warn "$server: proxy authentication is required (HTTP 407)"
+            return 1
+            ;;
+        [1-4][0-9][0-9])
+            say "$server: proxy OK (HTTP $code)"
+            return 0
+            ;;
+        *)
+            warn "$server: proxy returned no valid HTTP response"
+            return 1
+            ;;
+    esac
+}
+
+doctor_local() {
+    failed=0
+
+    if [ "$(/usr/bin/uname -s)" != "Darwin" ]; then
+        warn "this repository supports macOS only"
+        failed=1
+    else
+        say "macOS: OK"
+    fi
+
+    if [ ! -x "$SSH_BIN" ]; then
+        warn "ssh executable not found: $SSH_BIN"
+        failed=1
+    fi
+
+    if [ ! -x "$CURL_BIN" ]; then
+        warn "curl executable not found: $CURL_BIN"
+        failed=1
+    fi
+
+    if code=$("$CURL_BIN" -sS --max-time 12 \
+        --proxy "$(proxy_url)" \
+        -o /dev/null -w '%{http_code}' \
+        "$TEST_URL"); then
+        case "$code" in
+            407) warn "local proxy requires authentication (HTTP 407)"; failed=1 ;;
+            [1-4][0-9][0-9]) say "local proxy: OK (HTTP $code)" ;;
+            *) warn "local proxy returned no valid HTTP response"; failed=1 ;;
+        esac
+    else
+        warn "local proxy is unavailable at $(proxy_url)"
+        failed=1
+    fi
+
+    return "$failed"
+}
+
+doctor_one() {
+    server="$1"
+    failed=0
+
+    if assert_clean_ssh_alias "$server"; then
+        say "$server: SSH config OK"
+    else
+        failed=1
+    fi
+
+    if "$SSH_BIN" \
+        -o BatchMode=yes \
+        -o ClearAllForwardings=yes \
+        -o ConnectTimeout="$CONNECT_TIMEOUT" \
+        "$server" true >/dev/null 2>&1; then
+        say "$server: key login OK"
+    else
+        warn "$server: non-interactive key login failed"
+        failed=1
+    fi
+
+    if status_one "$server"; then
+        if ! test_one "$server"; then
+            failed=1
+        fi
+    else
+        failed=1
+    fi
+
+    return "$failed"
+}
+
+run_for_targets() {
+    callback="$1"
+    shift
+    run_failed=0
+
+    if [ "$#" -gt 0 ]; then
+        for server in "$@"; do
+            validate_alias "$server"
+            if ! is_configured "$server"; then
+                warn "$server: not listed in $SERVERS_FILE"
+                run_failed=1
+                continue
+            fi
+            if ! ( "$callback" "$server" ); then
+                run_failed=1
+            fi
+        done
+    else
+        for server in $SERVER_LIST; do
+            if ! ( "$callback" "$server" ); then
+                run_failed=1
+            fi
+        done
+    fi
+
+    return "$run_failed"
+}
+
+add_server() {
+    server="$1"
+    validate_alias "$server"
+
+    if is_configured "$server"; then
+        say "$server: already configured"
+        return 0
+    fi
+
+    if ! assert_clean_ssh_alias "$server"; then
+        return 1
+    fi
+
+    if ! "$SSH_BIN" \
+        -o BatchMode=yes \
+        -o ClearAllForwardings=yes \
+        -o ConnectTimeout="$CONNECT_TIMEOUT" \
+        "$server" true >/dev/null 2>&1; then
+        warn "$server: key login failed; server was not added"
+        return 1
+    fi
+
+    printf '\n%s\n' "$server" >> "$SERVERS_FILE"
+    SERVER_LIST="$SERVER_LIST $server"
+    say "$server: added to $SERVERS_FILE"
+    start_one "$server"
+}
+
+remove_server() {
+    server="$1"
+    validate_alias "$server"
+
+    if ! is_configured "$server"; then
+        say "$server: not configured"
+        return 0
+    fi
+
+    if ! stop_one "$server"; then
+        return 1
+    fi
+
+    temp_file=$(/usr/bin/mktemp "$CONFIG_DIR/servers.XXXXXX") || return 1
+    if ! "$AWK_BIN" -v target="$server" '
+        {
+            original = $0
+            normalized = $0
+            sub(/\r$/, "", normalized)
+            sub(/[ \t]*#.*/, "", normalized)
+            gsub(/^[ \t]+|[ \t]+$/, "", normalized)
+            if (normalized != target) print original
+        }
+    ' "$SERVERS_FILE" > "$temp_file"; then
+        /bin/rm -f "$temp_file"
+        return 1
+    fi
+
+    /bin/chmod 600 "$temp_file"
+    /bin/mv "$temp_file" "$SERVERS_FILE"
+    say "$server: removed from $SERVERS_FILE"
+}
+
+pause_all() {
+    if [ -e "$PLIST_PATH" ] && \
+        "$LAUNCHCTL_BIN" print "gui/$(/usr/bin/id -u)/$SERVICE_LABEL" >/dev/null 2>&1; then
+        "$LAUNCHCTL_BIN" bootout "gui/$(/usr/bin/id -u)" "$PLIST_PATH"
+        say "automatic recovery: paused"
+    fi
+
+    [ -n "$SERVER_LIST" ] || return 0
+    run_for_targets stop_one
+}
+
+resume_all() {
+    [ -e "$PLIST_PATH" ] || die "LaunchAgent not found: $PLIST_PATH (rerun scripts/install.sh)"
+
+    if ! "$LAUNCHCTL_BIN" print "gui/$(/usr/bin/id -u)/$SERVICE_LABEL" >/dev/null 2>&1; then
+        "$LAUNCHCTL_BIN" bootstrap "gui/$(/usr/bin/id -u)" "$PLIST_PATH"
+        say "automatic recovery: enabled"
+    fi
+
+    [ -n "$SERVER_LIST" ] || return 0
+    run_for_targets start_one
+}
+
+main() {
+    action="${1:-help}"
+    if [ "$#" -gt 0 ]; then
+        shift
+    fi
+
+    case "$action" in
+        help|-h|--help)
+            usage
+            return 0
+            ;;
+    esac
+
+    load_settings
+    prepare_state_dir
+    acquire_lock
+    load_servers
+
+    case "$action" in
+        add)
+            [ "$#" -eq 1 ] || die "add requires exactly one SSH alias"
+            add_server "$1"
+            ;;
+        remove)
+            [ "$#" -eq 1 ] || die "remove requires exactly one SSH alias"
+            remove_server "$1"
+            ;;
+        start)
+            [ -n "$SERVER_LIST" ] || die "no servers configured; run: codex-proxies add SSH_ALIAS"
+            run_for_targets start_one "$@"
+            ;;
+        stop)
+            [ -n "$SERVER_LIST" ] || exit 0
+            run_for_targets stop_one "$@"
+            ;;
+        restart)
+            [ -n "$SERVER_LIST" ] || die "no servers configured; run: codex-proxies add SSH_ALIAS"
+            run_for_targets stop_one "$@" || true
+            run_for_targets start_one "$@"
+            ;;
+        status)
+            [ -n "$SERVER_LIST" ] || die "no servers configured; run: codex-proxies add SSH_ALIAS"
+            run_for_targets status_one "$@"
+            ;;
+        test)
+            [ -n "$SERVER_LIST" ] || die "no servers configured; run: codex-proxies add SSH_ALIAS"
+            run_for_targets test_one "$@"
+            ;;
+        doctor)
+            doctor_local || local_failed=1
+            local_failed="${local_failed:-0}"
+            if [ -n "$SERVER_LIST" ]; then
+                run_for_targets doctor_one "$@" || local_failed=1
+            else
+                warn "no servers configured"
+                local_failed=1
+            fi
+            return "$local_failed"
+            ;;
+        ensure)
+            [ "$#" -eq 0 ] || die "ensure does not accept server arguments"
+            [ -n "$SERVER_LIST" ] || exit 0
+            run_for_targets start_one
+            ;;
+        pause)
+            [ "$#" -eq 0 ] || die "pause does not accept server arguments"
+            pause_all
+            ;;
+        resume)
+            [ "$#" -eq 0 ] || die "resume does not accept server arguments"
+            resume_all
+            ;;
+        *)
+            usage >&2
+            exit 2
+            ;;
+    esac
+}
+
+main "$@"

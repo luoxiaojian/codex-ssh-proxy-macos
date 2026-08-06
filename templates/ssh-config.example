@@ -1,0 +1,9 @@
+# This is a normal login alias for SSH and VS Code Remote SSH.
+# Do not add RemoteForward, LocalForward, or DynamicForward here.
+Host dev-a
+    HostName DEV_A_HOST_OR_IP
+    User DEV_USER
+    IdentityFile ~/.ssh/id_ed25519
+    IdentitiesOnly yes
+    ServerAliveInterval 50
+    ServerAliveCountMax 3
