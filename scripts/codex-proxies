@@ -10,6 +10,8 @@ SERVERS_FILE="${CODEX_PROXIES_SERVERS_FILE:-$CONFIG_DIR/servers.conf}"
 STATE_DIR="${CODEX_PROXIES_STATE_DIR:-/tmp/codex-proxies-$(/usr/bin/id -u)}"
 PLIST_PATH="${CODEX_PROXIES_PLIST_PATH:-$HOME/Library/LaunchAgents/io.github.codex-ssh-proxy.plist}"
 SERVICE_LABEL="io.github.codex-ssh-proxy"
+LOCAL_PROXY_PLIST_PATH="${CODEX_PROXIES_LOCAL_PROXY_PLIST_PATH:-$HOME/Library/LaunchAgents/io.github.codex-direct-http-proxy.plist}"
+LOCAL_PROXY_SERVICE_LABEL="io.github.codex-direct-http-proxy"
 
 SSH_BIN="${CODEX_PROXIES_SSH_BIN:-/usr/bin/ssh}"
 CURL_BIN="${CODEX_PROXIES_CURL_BIN:-/usr/bin/curl}"
@@ -20,6 +22,7 @@ LAUNCHCTL_BIN="${CODEX_PROXIES_LAUNCHCTL_BIN:-/bin/launchctl}"
 LOCAL_PROXY_HOST="::1"
 LOCAL_PROXY_PORT="7890"
 REMOTE_PROXY_PORT="17890"
+PROXY_MODE="http-forward"
 CONNECT_TIMEOUT="10"
 SERVER_ALIVE_INTERVAL="50"
 SERVER_ALIVE_COUNT_MAX="3"
@@ -82,6 +85,20 @@ validate_local_host() {
     esac
 }
 
+validate_proxy_mode() {
+    case "$PROXY_MODE" in
+        direct-http|http-forward) ;;
+        *) die "PROXY_MODE must be direct-http or http-forward" ;;
+    esac
+
+    if [ "$PROXY_MODE" = "direct-http" ]; then
+        case "$LOCAL_PROXY_HOST" in
+            127.0.0.1|::1) ;;
+            *) die "direct-http requires LOCAL_PROXY_HOST=127.0.0.1 or ::1" ;;
+        esac
+    fi
+}
+
 validate_alias() {
     alias_name="$1"
 
@@ -117,6 +134,7 @@ load_settings() {
         value=${line#*=}
 
         case "$key" in
+            PROXY_MODE) PROXY_MODE="$value" ;;
             LOCAL_PROXY_HOST) LOCAL_PROXY_HOST="$value" ;;
             LOCAL_PROXY_PORT) LOCAL_PROXY_PORT="$value" ;;
             REMOTE_PROXY_PORT) REMOTE_PROXY_PORT="$value" ;;
@@ -127,6 +145,7 @@ load_settings() {
         esac
     done < "$SETTINGS_FILE"
 
+    validate_proxy_mode
     validate_local_host
     validate_port LOCAL_PROXY_PORT "$LOCAL_PROXY_PORT"
     validate_port REMOTE_PROXY_PORT "$REMOTE_PROXY_PORT"
@@ -233,7 +252,7 @@ socket_for() {
     printf '%s/%s.sock\n' "$STATE_DIR" "$1"
 }
 
-proxy_url() {
+local_proxy_url() {
     case "$LOCAL_PROXY_HOST" in
         *:*) printf 'http://[%s]:%s\n' "$LOCAL_PROXY_HOST" "$LOCAL_PROXY_PORT" ;;
         *) printf 'http://%s:%s\n' "$LOCAL_PROXY_HOST" "$LOCAL_PROXY_PORT" ;;
@@ -304,7 +323,7 @@ start_one() {
         -o RequestTTY=no \
         -R "$(forward_spec)" \
         "$server"; then
-        say "$server: started (remote 127.0.0.1:$REMOTE_PROXY_PORT -> local $(proxy_url))"
+        say "$server: started (remote http://127.0.0.1:$REMOTE_PROXY_PORT -> local $(local_proxy_url))"
         return 0
     fi
 
@@ -414,7 +433,7 @@ doctor_local() {
     fi
 
     if code=$("$CURL_BIN" -sS --max-time 12 \
-        --proxy "$(proxy_url)" \
+        --proxy "$(local_proxy_url)" \
         -o /dev/null -w '%{http_code}' \
         "$TEST_URL"); then
         case "$code" in
@@ -423,7 +442,7 @@ doctor_local() {
             *) warn "local proxy returned no valid HTTP response"; failed=1 ;;
         esac
     else
-        warn "local proxy is unavailable at $(proxy_url)"
+        warn "local proxy is unavailable at $(local_proxy_url)"
         failed=1
     fi
 
@@ -551,6 +570,47 @@ remove_server() {
     say "$server: removed from $SERVERS_FILE"
 }
 
+local_proxy_agent_loaded() {
+    "$LAUNCHCTL_BIN" print \
+        "gui/$(/usr/bin/id -u)/$LOCAL_PROXY_SERVICE_LABEL" >/dev/null 2>&1
+}
+
+stop_managed_local_proxy() {
+    if local_proxy_agent_loaded; then
+        if [ -e "$LOCAL_PROXY_PLIST_PATH" ]; then
+            "$LAUNCHCTL_BIN" bootout \
+                "gui/$(/usr/bin/id -u)" "$LOCAL_PROXY_PLIST_PATH"
+        else
+            "$LAUNCHCTL_BIN" bootout \
+                "gui/$(/usr/bin/id -u)/$LOCAL_PROXY_SERVICE_LABEL"
+        fi
+        say "managed local proxy: stopped"
+    fi
+}
+
+ensure_managed_local_proxy() {
+    if [ "$PROXY_MODE" != "direct-http" ]; then
+        stop_managed_local_proxy
+        return 0
+    fi
+
+    if [ ! -e "$LOCAL_PROXY_PLIST_PATH" ]; then
+        warn "managed local proxy LaunchAgent not found; assuming manual proxy lifecycle"
+        return 0
+    fi
+
+    if ! local_proxy_agent_loaded; then
+        "$LAUNCHCTL_BIN" bootstrap \
+            "gui/$(/usr/bin/id -u)" "$LOCAL_PROXY_PLIST_PATH"
+        say "managed local proxy: enabled"
+    fi
+}
+
+restart_managed_local_proxy() {
+    stop_managed_local_proxy
+    ensure_managed_local_proxy
+}
+
 pause_all() {
     if [ -e "$PLIST_PATH" ] && \
         "$LAUNCHCTL_BIN" print "gui/$(/usr/bin/id -u)/$SERVICE_LABEL" >/dev/null 2>&1; then
@@ -558,12 +618,16 @@ pause_all() {
         say "automatic recovery: paused"
     fi
 
+    stop_managed_local_proxy
+
     [ -n "$SERVER_LIST" ] || return 0
     run_for_targets stop_one
 }
 
 resume_all() {
     [ -e "$PLIST_PATH" ] || die "LaunchAgent not found: $PLIST_PATH (rerun scripts/install.sh)"
+
+    ensure_managed_local_proxy
 
     if ! "$LAUNCHCTL_BIN" print "gui/$(/usr/bin/id -u)/$SERVICE_LABEL" >/dev/null 2>&1; then
         "$LAUNCHCTL_BIN" bootstrap "gui/$(/usr/bin/id -u)" "$PLIST_PATH"
@@ -595,6 +659,7 @@ main() {
     case "$action" in
         add)
             [ "$#" -eq 1 ] || die "add requires exactly one SSH alias"
+            ensure_managed_local_proxy
             add_server "$1"
             ;;
         remove)
@@ -603,6 +668,7 @@ main() {
             ;;
         start)
             [ -n "$SERVER_LIST" ] || die "no servers configured; run: codex-proxies add SSH_ALIAS"
+            ensure_managed_local_proxy
             run_for_targets start_one "$@"
             ;;
         stop)
@@ -610,7 +676,17 @@ main() {
             run_for_targets stop_one "$@"
             ;;
         restart)
-            [ -n "$SERVER_LIST" ] || die "no servers configured; run: codex-proxies add SSH_ALIAS"
+            if [ "$#" -eq 0 ]; then
+                restart_managed_local_proxy
+                if [ -z "$SERVER_LIST" ]; then
+                    say "no servers configured"
+                    return 0
+                fi
+            else
+                [ -n "$SERVER_LIST" ] || \
+                    die "no servers configured; run: codex-proxies add SSH_ALIAS"
+                ensure_managed_local_proxy
+            fi
             run_for_targets stop_one "$@" || true
             run_for_targets start_one "$@"
             ;;
@@ -635,6 +711,7 @@ main() {
             ;;
         ensure)
             [ "$#" -eq 0 ] || die "ensure does not accept server arguments"
+            ensure_managed_local_proxy
             [ -n "$SERVER_LIST" ] || exit 0
             run_for_targets start_one
             ;;

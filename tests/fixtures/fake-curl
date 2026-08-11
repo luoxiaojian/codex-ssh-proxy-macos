@@ -1,4 +1,8 @@
 #!/bin/sh
 
+if [ -n "${FAKE_CURL_LOG:-}" ]; then
+    printf '%s\n' "$*" >> "$FAKE_CURL_LOG"
+fi
+
 echo "401"
 exit 0

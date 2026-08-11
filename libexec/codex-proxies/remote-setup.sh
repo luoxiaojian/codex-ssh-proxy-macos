@@ -68,6 +68,27 @@ strip_managed_block() {
     ' "$file"
 }
 
+write_shell_proxy_vars() {
+    printf '%s\n' 'unset ALL_PROXY all_proxy'
+    printf '%s\n' "export HTTP_PROXY=http://127.0.0.1:$REMOTE_PROXY_PORT"
+    printf '%s\n' "export HTTPS_PROXY=http://127.0.0.1:$REMOTE_PROXY_PORT"
+    printf '%s\n' "export http_proxy=http://127.0.0.1:$REMOTE_PROXY_PORT"
+    printf '%s\n' "export https_proxy=http://127.0.0.1:$REMOTE_PROXY_PORT"
+    printf '%s\n' 'export NODE_USE_ENV_PROXY=1'
+    printf '%s\n' 'export NO_PROXY=127.0.0.1,localhost,::1'
+    printf '%s\n' 'export no_proxy=127.0.0.1,localhost,::1'
+}
+
+write_env_proxy_vars() {
+    printf '%s\n' "HTTP_PROXY=http://127.0.0.1:$REMOTE_PROXY_PORT"
+    printf '%s\n' "HTTPS_PROXY=http://127.0.0.1:$REMOTE_PROXY_PORT"
+    printf '%s\n' "http_proxy=http://127.0.0.1:$REMOTE_PROXY_PORT"
+    printf '%s\n' "https_proxy=http://127.0.0.1:$REMOTE_PROXY_PORT"
+    printf '%s\n' 'NODE_USE_ENV_PROXY=1'
+    printf '%s\n' 'NO_PROXY=127.0.0.1,localhost,::1'
+    printf '%s\n' 'no_proxy=127.0.0.1,localhost,::1'
+}
+
 write_shell_file() {
     file="$1"
     [ -e "$file" ] || : > "$file"
@@ -76,13 +97,7 @@ write_shell_file() {
 
     if ! {
         printf '%s\n' "$BEGIN_MARKER"
-        printf '%s\n' "export HTTP_PROXY=http://127.0.0.1:$REMOTE_PROXY_PORT"
-        printf '%s\n' "export HTTPS_PROXY=http://127.0.0.1:$REMOTE_PROXY_PORT"
-        printf '%s\n' "export http_proxy=http://127.0.0.1:$REMOTE_PROXY_PORT"
-        printf '%s\n' "export https_proxy=http://127.0.0.1:$REMOTE_PROXY_PORT"
-        printf '%s\n' 'export NO_PROXY=127.0.0.1,localhost,::1'
-        printf '%s\n' 'export no_proxy=127.0.0.1,localhost,::1'
-        printf '%s\n' 'export NODE_USE_ENV_PROXY=1'
+        write_shell_proxy_vars
         printf '%s\n' 'if [ -r "$HOME/.codex/mac-ca.pem" ]; then'
         printf '%s\n' '    export NODE_EXTRA_CA_CERTS="$HOME/.codex/mac-ca.pem"'
         printf '%s\n' '    export CODEX_CA_CERTIFICATE="$HOME/.codex/mac-ca.pem"'
@@ -108,12 +123,7 @@ write_env_file() {
 
     if ! {
         printf '%s\n' "$BEGIN_MARKER"
-        printf '%s\n' "HTTP_PROXY=http://127.0.0.1:$REMOTE_PROXY_PORT"
-        printf '%s\n' "HTTPS_PROXY=http://127.0.0.1:$REMOTE_PROXY_PORT"
-        printf '%s\n' "http_proxy=http://127.0.0.1:$REMOTE_PROXY_PORT"
-        printf '%s\n' "https_proxy=http://127.0.0.1:$REMOTE_PROXY_PORT"
-        printf '%s\n' 'NO_PROXY=127.0.0.1,localhost,::1'
-        printf '%s\n' 'no_proxy=127.0.0.1,localhost,::1'
+        write_env_proxy_vars
         if [ -r "$CA_FILE" ]; then
             printf '%s\n' "SSL_CERT_FILE=$CA_FILE"
             printf '%s\n' "CODEX_CA_CERTIFICATE=$CA_FILE"

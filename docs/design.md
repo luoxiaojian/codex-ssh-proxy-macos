@@ -1,60 +1,99 @@
 # 设计说明
 
-## 为什么不把 `RemoteForward` 写进普通 SSH Host
+## 最终架构
 
-VS Code Remote SSH 与终端都使用普通 SSH Host。如果该 Host 自带 `RemoteForward`：
-
-- 每次普通 SSH 或 VS Code 连接都会再次申请同一个远端端口。
-- VS Code 可能把检测到的远端端口自动转发回 Mac。
-- 当远端和本地都使用 `7890` 时，错误的自动转发可能覆盖 Clash 的监听或形成转发环路。
-
-本仓库只在 `codex-proxies` 启动的后台 SSH master 上动态添加 `-R`。普通 SSH 与 VS Code 仍然使用原始登录别名，但不会携带反向转发。
-
-## 为什么服务器使用 `17890`
-
-本地和远端使用不同端口可以降低误配置风险：
+默认 `direct-http` 模式保留 HTTP 代理语义，只替换 Clash 这一实现：
 
 ```text
-remote 127.0.0.1:17890 -> local [::1]:7890
+remote HTTP_PROXY=http://127.0.0.1:17890
+        -> OpenSSH fixed reverse forwarding
+        -> Mac http://[::1]:7890
+        -> bundled direct-http-proxy.py
+        -> Mac direct/VPN route
 ```
 
-即使 VS Code 误处理远端 `17890`，它也不会直接覆盖本地代理的 `7890`。README 仍要求 VS Code 忽略两个端口，形成第二层保护。
+远端程序看到的是普通 HTTP/CONNECT 代理，因此 Codex CLI、IDE 扩展、Apps/MCP 相关进程和 `curl` 可以共享同一套 `HTTP_PROXY` / `HTTPS_PROXY` 环境。
 
-## 为什么本地目标默认使用 `::1`
+## 为什么没有把 SOCKS 作为默认方案
 
-SSH 客户端运行在 Mac 上，它访问的是本机回环地址。IPv6 回环地址与常见的 VS Code IPv4 自动转发监听进一步隔离。
+OpenSSH 支持反向动态 SOCKS 转发，看起来可以完全省掉 Mac 上的代理进程。但 Codex 的不同网络路径并不都稳定支持只配置 `ALL_PROXY=socks5h://...`。官方仓库中的 [SOCKS-only Apps/MCP 兼容性问题 #16360](https://github.com/openai/codex/issues/16360) 展示了主请求成功而 Apps/MCP 初始化仍失败的情况。
 
-如果代理客户端只监听 IPv4，可以在 `settings.conf` 中使用 `127.0.0.1`。这时必须确认 VS Code 的端口忽略配置已经生效。
+因此这里选择一个很小的 HTTP 适配层：远端接口不变，底层连接仍通过 Mac 默认路由直接发出。它比要求所有调用路径同时正确支持 SOCKS 更可控。
 
-## 为什么不需要 Allow LAN
+## 内置代理的边界
 
-`Allow LAN` 控制其他局域网设备能否访问代理。SSH 客户端访问 `::1` 或 `127.0.0.1` 属于 Mac 本机流量，因此无需开放局域网监听。
+`direct-http-proxy.py` 只使用 Python 标准库，并刻意限制能力：
 
-## 进程和状态模型
+- 只允许监听 `127.0.0.1` 或 `::1`。
+- 明文 HTTP 只允许目标端口 `80`。
+- HTTPS CONNECT 只允许目标端口 `443`。
+- DNS 在 Mac 上解析，并只连接解析结果中的公网单播地址。
+- 拒绝回环、私网、链路本地、保留、未指定和组播地址。
+- 不进行 TLS 解密，不读取请求内容或 Codex 凭据，也不记录目标地址。
 
-- 每台服务器对应一个独立的 OpenSSH master。
+它不是通用代理协议客户端。如果 Mac 本身必须先经过另一个 HTTP/CONNECT 代理，应使用 `PROXY_MODE=http-forward`。如果 Mac 通过 VPN 获得可用的默认路由，`direct-http` 可以直接使用该路由。
+
+## 为什么使用固定反向转发
+
+每个受管 SSH master 都添加：
+
+```text
+-R 127.0.0.1:17890:[::1]:7890
+```
+
+其中 `17890` 在服务器回环地址监听，`7890` 在 Mac 回环地址监听。每台服务器有独立的网络命名空间，因此可以同时使用同一个远端端口。
+
+普通 SSH Host 不能预置 `LocalForward`、`RemoteForward` 或 `DynamicForward`。如果普通 Shell、VS Code 和后台管理器都重复申请转发，容易发生端口竞争；错误的双向映射还可能形成 socket 循环。
+
+## 两种模式
+
+`direct-http`：
+
+```text
+remote :17890 -> SSH -> managed local HTTP proxy :7890 -> direct egress
+```
+
+`http-forward`：
+
+```text
+remote :17890 -> SSH -> existing local HTTP/CONNECT proxy :7890
+```
+
+两种模式使用相同的 SSH 转发和远端环境。切换模式只改变谁监听 Mac 的 `LOCAL_PROXY_HOST:LOCAL_PROXY_PORT`。进入 `http-forward` 时，管理命令会停止内置代理，避免和外部代理争用端口。
+
+为兼容旧安装，缺少 `PROXY_MODE` 的配置按 `http-forward` 解释；新示例显式使用 `direct-http`。
+
+## 进程和恢复模型
+
+- `io.github.codex-direct-http-proxy` LaunchAgent 保持内置代理存活。
+- `io.github.codex-ssh-proxy` LaunchAgent 每 60 秒执行一次 `ensure`。
+- 每台服务器对应独立的 OpenSSH master。
 - Control Socket 位于 `/tmp/codex-proxies-<uid>/`，目录权限为 `0700`。
-- 工具用一个原子目录锁序列化并发操作。
-- 启动前会删除已确认失效的陈旧 socket。
-- LaunchAgent 每 60 秒执行 `ensure`，只重建已停止的隧道。
-- `test` 不把 HTTP `401` 当作失败；未认证的 OpenAI API 返回仍然证明 DNS、TCP、代理和 TLS 链路可用。
+- 原子目录锁会序列化管理操作；启动前会删除确认失效的陈旧 socket。
+- `pause` 同时停止两个 LaunchAgent 和全部隧道；`resume` 按依赖顺序恢复。
+- `doctor` 检查本地 HTTP 代理，再检查 SSH 和远端完整链路。
+- `test` 接受 `1xx` 到 `4xx` 响应；未认证 API 的 `401` 足以证明 DNS、TCP、代理和 TLS 链路正常。
 
 ## 配置边界
 
-仓库只保存示例。真实配置安装到：
+真实配置安装到：
 
 ```text
 ~/.config/codex-proxies/settings.conf
 ~/.config/codex-proxies/servers.conf
 ```
 
-`servers.conf` 只保存 SSH 别名。服务器地址、用户名、私钥和 ProxyJump 等信息继续由用户自己的 `~/.ssh/config` 管理。
+`servers.conf` 只保存 SSH 别名。地址、用户名、私钥和 ProxyJump 由 SSH 配置管理。
 
-远端配置脚本只修改带以下标记的块：
+核心安装器、`codex-proxies` 和 `codex-proxy-configure-remote` 都不修改 `~/.ssh/config`。独立的 `ssh-key-setup` 只有在用户显式调用时才通过系统 `ssh-copy-id` 安装公钥，并在主配置顶部写入它自己的带标记 Host 块。
+
+该块只包含普通登录参数和 `IdentityFile`，不包含任何代理或转发。工具不读取代理配置，也不调用任何代理命令。现有非托管同名 Host 不会被覆盖；更新前的主配置保存在 `~/.ssh/config.ssh-key-setup.bak`。
+
+远端脚本只修改以下标记之间的内容：
 
 ```text
 # >>> CODEX_SSH_PROXY >>>
 # <<< CODEX_SSH_PROXY <<<
 ```
 
-重复运行不会生成重复块；移除操作也只删除这个托管块。
+它设置 `HTTP_PROXY`、`HTTPS_PROXY`、小写变体、`NO_PROXY` 和 `NODE_USE_ENV_PROXY=1`，并清除继承的 `ALL_PROXY`。重复运行不会产生重复块，移除操作也只删除托管块。

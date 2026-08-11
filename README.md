@@ -1,78 +1,122 @@
 # Codex SSH Proxy for macOS
 
-在 Mac 上运行 Clash（或其他 HTTP 代理），通过独立的 SSH 反向隧道，让 Linux 服务器上的 Codex CLI 和 VS Code Codex 扩展复用 Mac 的网络。
+让 Linux 服务器上的 Codex CLI 和 VS Code Codex 扩展复用 Mac 的网络出口，同时不依赖 Clash。
 
-本仓库是一个脱敏、配置驱动的 macOS 工作流。仓库中不保存服务器 IP、用户名、SSH 私钥、Codex 登录信息或 CA 文件。
+默认方案由两部分组成：仓库自带的轻量 HTTP 代理只监听 Mac 回环地址；OpenSSH 把每台服务器的回环端口固定反向转发到这个代理。远端继续使用兼容性更好的 `HTTP_PROXY` / `HTTPS_PROXY`。
 
 ```text
 服务器：Codex CLI / VS Code Codex 扩展
                   │
-                  │ HTTP(S)_PROXY=http://127.0.0.1:17890
+                  │ HTTP_PROXY / HTTPS_PROXY
                   ▼
-服务器：127.0.0.1:17890
+       http://127.0.0.1:17890
                   │
-                  │ SSH RemoteForward
+                  │ OpenSSH fixed reverse forwarding
                   ▼
-Mac：[::1]:7890（Clash HTTP / Mixed 端口）
+          Mac http://[::1]:7890
                   │
+                  │ 仓库自带的 direct-http-proxy.py
                   ▼
              OpenAI / 互联网
 ```
 
-为什么使用两个端口：
+默认模式不安装 Homebrew 包，不解析或接管 TLS，也不读取 Codex 登录信息。代理使用 Python 标准库，只允许访问公网 HTTP `80` 和 HTTPS CONNECT `443`，并拒绝回环、私网、链路本地、保留及组播地址。
 
-- `7890` 是 Mac 上的本地代理端口。
-- `17890` 是每台服务器自己的回环监听端口。
-- VS Code 忽略这两个端口，避免自动端口转发形成 socket 循环。
-- SSH 登录连接与代理隧道是不同进程；关闭 VS Code 或退出远端 Shell 不会误关隧道。
+本仓库是脱敏、配置驱动的 macOS 工作流。仓库中不保存服务器 IP、用户名、SSH 私钥、Codex 登录信息或 CA 文件。
 
-仓库中的主要工具：
+## 工具和模式
 
 | 命令 | 用途 |
 | --- | --- |
-| `codex-proxies` | 增删服务器、启动/停止隧道、状态检查和自动恢复 |
-| `codex-proxy-configure-remote` | 幂等配置远端代理环境和可选 CA |
+| `codex-proxies` | 增删服务器、管理本地代理和隧道、检查状态及自动恢复 |
+| `codex-proxy-configure-remote` | 幂等配置远端 HTTP 代理环境和可选 CA |
+| `ssh-key-setup` | 独立配置 SSH 公钥免密登录；不读取或调用代理配置 |
 | `codex-proxy-uninstall` | 卸载本地工具；默认保留配置 |
 
-> 支持范围：本地端限制为 macOS；远端脚本面向常见 Linux Bash/Zsh 环境。所有服务器必须支持 SSH 密钥登录。
+两种运行模式：
 
-补充资料：[设计说明](docs/design.md) · [从旧方案迁移](docs/migration.md) · [安全说明](SECURITY.md)
+- `direct-http`：默认。运行仓库自带的本地代理，由 Mac 默认路由直接访问目标地址，不需要 Clash。
+- `http-forward`：兼容模式。把 SSH 隧道接到 Mac 上已有的 HTTP/CONNECT 代理；Clash 只是可选实现之一。
 
-## 1. 第一次配置：接入第一台服务器
+旧版 `settings.conf` 没有 `PROXY_MODE` 时仍按 `http-forward` 解释，升级不会静默切断已有代理。新安装使用 `direct-http`。
 
-### 1.1 准备 Mac 和服务器
+补充资料：[设计说明](docs/design.md) · [迁移说明](docs/migration.md) · [安全说明](SECURITY.md)
 
-需要：
+## 1. 第一次配置
+
+### 1.1 前提
+
+Mac 需要：
 
 - macOS 自带的 OpenSSH、`curl`、`launchd` 和 `plutil`
-- VS Code 与 **Remote - SSH** 扩展
-- Clash 或其他提供 HTTP/Mixed 端口的本地代理
-- 一台可通过 SSH 密钥登录的 Linux 服务器
-- 服务器上的 `curl`
+- `/usr/bin/ssh-copy-id`（仅使用独立的 `ssh-key-setup` 时需要）
+- `/usr/bin/python3`；也可以在安装时用 `CODEX_PROXIES_PYTHON_BIN` 指定 Python 3
+- 能通过默认路由或 VPN 直接访问 OpenAI/ChatGPT 域名
+- VS Code 与 Remote - SSH 扩展（使用 IDE 时）
+
+服务器需要：
+
+- 能用密码登录一次以安装公钥，或者已经具备 SSH 密钥登录
+- 常见 Linux Bash 或 Zsh 环境
+- `curl`
 
 建议使用普通开发用户，不要默认使用 `root`。
 
-### 1.2 配置普通 SSH 别名
+### 1.2 安装
 
-先在 `~/.ssh/config` 中配置一个普通登录别名。可以参考 [`templates/ssh-config.example`](templates/ssh-config.example)：
-
-```sshconfig
-Host dev-a
-    HostName DEV_A_HOST_OR_IP
-    User DEV_USER
-    IdentityFile ~/.ssh/id_ed25519
-    IdentitiesOnly yes
-    ServerAliveInterval 50
-    ServerAliveCountMax 3
+```bash
+git clone https://github.com/luoxiaojian/codex-ssh-proxy-macos.git
+cd codex-ssh-proxy-macos
+./scripts/install.sh
 ```
 
-要求：
+安装器会创建：
 
-- `dev-a` 只是示例，请使用自己的别名。
-- 必须能无密码、非交互式地使用 SSH 密钥登录。
-- 这个 Host 中不能包含 `LocalForward`、`RemoteForward` 或 `DynamicForward`；隧道工具会在运行时动态添加反向转发。
+```text
+~/.local/bin/codex-proxies
+~/.local/bin/codex-proxy-configure-remote
+~/.local/bin/ssh-key-setup
+~/.local/bin/codex-proxy-uninstall
+~/.local/libexec/codex-proxies/direct-http-proxy.py
+~/.config/codex-proxies/settings.conf
+~/.config/codex-proxies/servers.conf
+~/Library/LaunchAgents/io.github.codex-direct-http-proxy.plist
+~/Library/LaunchAgents/io.github.codex-ssh-proxy.plist
+```
 
-验证：
+两个 LaunchAgent 分别负责本地代理存活和每 60 秒恢复 SSH 隧道。安装器本身不会修改 `~/.ssh/config`，也不会覆盖已有的 `settings.conf` 或 `servers.conf`；只有显式运行独立的 `ssh-key-setup` 才会添加或更新它自己的 SSH Host 块。
+
+如果 `~/.local/bin` 不在 `PATH`：
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+不希望安装 LaunchAgent 时可执行 `./scripts/install.sh --no-launch-agent`。这种方式需要手动运行本地代理，也不会自动恢复隧道；安装器会输出对应命令。对已有安装重新执行该命令，也会停用并移除本项目的两个 LaunchAgent。
+
+### 1.3 配置普通 SSH 别名和免密登录
+
+新机器优先使用刚安装的独立工具，按“本地 SSH 名称、服务器 IP/域名、远端用户”的顺序执行：
+
+```bash
+ssh-key-setup dev-a DEV_A_HOST_OR_IP DEV_USER
+```
+
+系统 `ssh-copy-id` 会要求输入一次服务器密码并由 SSH 服务端直接校验；脚本本身不会读取、保存或记录密码。指定其他私钥或端口时：
+
+```bash
+ssh-key-setup dev-a DEV_A_HOST_OR_IP DEV_USER \
+  --identity ~/.ssh/id_ed25519 \
+  --port 22
+```
+
+工具不会生成、覆盖或上传私钥，只会安装对应公钥。公钥安装成功后，它会在 `~/.ssh/config` 顶部写入带标记的普通 `Host` 块，配置 `HostName`、`User`、`Port`、`IdentityFile` 和 `IdentitiesOnly`，然后分别通过原始地址和新别名验证密钥登录。修改前的配置保存在 `~/.ssh/config.ssh-key-setup.bak`。
+
+`ssh-key-setup` 是完全独立的 SSH 工具：不读取 `~/.config/codex-proxies`，也不调用 `codex-proxies` 或 `codex-proxy-configure-remote`。已有的非托管同名 `Host` 会被拒绝，避免覆盖手工配置；重复运行工具自己创建的 Host 则会幂等更新。首次遇到主机密钥时使用 OpenSSH `accept-new`，已经变化的主机密钥仍会被拒绝。
+
+不使用该工具时，也可以参考 [`templates/ssh-config.example`](templates/ssh-config.example) 手工配置普通 Host；不要在其中加入 `LocalForward`、`RemoteForward` 或 `DynamicForward`。
+
+无论采用哪种方式，最后验证：
 
 ```bash
 ssh -o BatchMode=yes dev-a 'echo SSH_KEY_OK'
@@ -81,197 +125,110 @@ ssh -G dev-a | grep -E '^(localforward|remoteforward|dynamicforward)'
 
 第二条命令正常情况下不应输出内容。
 
-### 1.3 启动并检查 Clash
+### 1.4 检查 Mac 的直接出口
 
-当前方案仍然需要一个本地 HTTP 代理。Clash 是默认示例，但可以换成其他兼容客户端。
-
-默认配置要求代理监听 `[::1]:7890`：
+内置代理使用 socket 直接连接目标，不读取 `HTTP_PROXY`、`HTTPS_PROXY` 或 macOS 的 HTTP 代理设置。先绕过环境代理检查默认路由：
 
 ```bash
-lsof -nP -iTCP:7890 -sTCP:LISTEN
 curl -sS --max-time 12 \
-  --proxy 'http://[::1]:7890' \
+  --noproxy '*' \
   -o /dev/null -w 'HTTP %{http_code}\n' \
   https://api.openai.com/v1/models
 ```
 
 未携带凭据时返回 `401` 是正常的；关键是收到 HTTP 状态码，而不是连接拒绝或超时。
 
-不需要开启 Clash 的 **Allow LAN**。SSH 客户端是在 Mac 本机访问 `::1`，属于回环连接，不是局域网设备访问。
+如果失败，请先恢复 Mac 的直接/VPN 路由，或使用后文的 `http-forward`。这些脚本不会实现 VMess、VLESS、Trojan 或 Shadowsocks 等协议。
 
-如果代理只监听 IPv4，请编辑安装后生成的 `settings.conf`：
+### 1.5 接入服务器并建立隧道
 
-```text
-LOCAL_PROXY_HOST=127.0.0.1
-```
-
-使用 IPv4 时更要确保 VS Code 已忽略 `7890`，且该端口只有本地代理监听。
-
-### 1.4 安装仓库工具
-
-克隆仓库后执行：
-
-```bash
-git clone https://github.com/YOUR_ORG/codex-ssh-proxy-macos.git
-cd codex-ssh-proxy-macos
-./scripts/install.sh
-```
-
-安装内容：
-
-```text
-~/.local/bin/codex-proxies
-~/.local/bin/codex-proxy-configure-remote
-~/.local/bin/codex-proxy-uninstall
-~/.local/libexec/codex-proxies/
-~/.config/codex-proxies/settings.conf
-~/.config/codex-proxies/servers.conf
-~/Library/LaunchAgents/io.github.codex-ssh-proxy.plist
-```
-
-如果 `~/.local/bin` 不在 `PATH` 中，把它加入 Mac 的 Shell 配置：
-
-```bash
-export PATH="$HOME/.local/bin:$PATH"
-```
-
-安装器不会修改 `~/.ssh/config`，也不会覆盖已有的 `settings.conf` 或 `servers.conf`。
-
-### 1.5 添加第一台服务器并建立隧道
-
-先确保 Clash 已启动，然后执行：
+确认 `ssh dev-a` 可以免密登录后，代理工具仍按原来的清晰边界分别执行：
 
 ```bash
 codex-proxies add dev-a
-```
-
-`add` 会依次验证：
-
-1. SSH 别名存在。
-2. Host 没有预设端口转发。
-3. SSH 密钥登录可用。
-4. 将别名加入 `servers.conf`。
-5. 创建服务器 `127.0.0.1:17890` → Mac `[::1]:7890` 的隧道。
-
-检查：
-
-```bash
 codex-proxies status dev-a
 ```
 
-### 1.6 配置服务器环境
+`add` 会验证 SSH 别名、禁止已有转发、检查密钥登录，然后建立：
 
-默认情况下执行：
+```text
+server 127.0.0.1:17890 -> SSH -> Mac [::1]:7890
+```
+
+SSH 登录连接与代理隧道是不同进程。关闭 VS Code 或退出远端 Shell 不会关闭受管隧道。
+
+### 1.6 配置远端环境
+
+执行：
 
 ```bash
 codex-proxy-configure-remote dev-a
 ```
 
-脚本会在服务器上：
+脚本会：
 
-- 把一个带标记的代理块放到 `~/.bashrc` 开头；Zsh 用户使用 `~/.zshenv`
+- 把带标记的托管块写到 `~/.bashrc` 开头；Zsh 使用 `~/.zshenv`
 - 更新 `~/.codex/.env`
-- 同时设置大小写形式的 HTTP(S) 代理变量
-- 设置 `NODE_USE_ENV_PROXY=1`
-- 保留原文件内容，并在第一次修改时创建 `*.codex-proxy.bak`
+- 设置大小写形式的 `HTTP_PROXY` 和 `HTTPS_PROXY`
+- 设置 `NODE_USE_ENV_PROXY=1`，并清除继承的 `ALL_PROXY`
+- 保留原内容，并在第一次修改时创建 `*.codex-proxy.bak`
 - 通过 `127.0.0.1:17890` 发起真实 HTTPS 测试
 
-这些变量对该远端用户启动的其他命令也会生效。当隧道停止时，这些程序的外网访问也会失败；如果团队不接受用户级全局代理，应先改造为团队自己的进程级环境注入方案。
+这些变量会影响该远端用户后续启动的其他命令。若团队不接受用户级代理，应改成团队自己的进程级环境注入。
 
-自动识别失败时可以指定远端 Shell：
+自动识别 Shell 失败时：
 
 ```bash
 codex-proxy-configure-remote dev-a --shell bash
 codex-proxy-configure-remote dev-a --shell zsh
 ```
 
-#### 可选：企业代理或私有 CA
+### 1.7 可选：企业 CA
 
 只有网络存在 TLS 解密、企业根证书或 Codex 明确报告证书错误时才需要自定义 CA。
-
-在 Mac 导出 PEM 后交给配置脚本：
 
 ```bash
 security find-certificate -a -p > "$HOME/mac-ca.pem"
 codex-proxy-configure-remote dev-a --ca "$HOME/mac-ca.pem"
 ```
 
-CA 会上传到服务器的 `~/.codex/mac-ca.pem`。脚本随后设置：
+CA 会保存到服务器的 `~/.codex/mac-ca.pem`，并配置 `CODEX_CA_CERTIFICATE`、`SSL_CERT_FILE` 和 `NODE_EXTRA_CA_CERTS`。不要把 PEM 放进仓库。
 
-```text
-CODEX_CA_CERTIFICATE
-SSL_CERT_FILE
-NODE_EXTRA_CA_CERTS
-```
+### 1.8 Codex 与 VS Code Remote
 
-不要把 PEM 文件放进仓库。
-
-### 1.7 安装并登录 Codex
-
-重新 SSH 登录，让新会话读取代理环境：
+重新连接 SSH，让新进程继承代理环境：
 
 ```bash
 ssh dev-a
-```
-
-如果尚未安装 Codex，可以使用官方独立安装器：
-
-```bash
-curl -fsSL https://chatgpt.com/codex/install.sh | sh
-```
-
-也可以在已使用 NVM 的环境中安装 npm 包：
-
-```bash
-npm install -g @openai/codex
-```
-
-验证并在无界面服务器上登录：
-
-```bash
 codex --version
 codex login --device-auth
 codex login status
 ```
 
-设备码属于短时凭据，不要截图或发送给他人。
-
-### 1.8 配置 VS Code Remote
-
-把 [`templates/vscode-settings.jsonc`](templates/vscode-settings.jsonc) 中的 `remote.portsAttributes` 合并进 Mac 的 VS Code 用户设置：
+把 [`templates/vscode-settings.jsonc`](templates/vscode-settings.jsonc) 中的 `remote.portsAttributes` 合并到 Mac 的 VS Code 用户设置。至少应忽略 `17890`：
 
 ```json
 "remote.portsAttributes": {
   "7890": {
-    "label": "Local proxy (do not forward)",
+    "label": "Codex local HTTP proxy (do not forward)",
     "onAutoForward": "ignore"
   },
   "17890": {
-    "label": "Codex reverse proxy (do not forward)",
+    "label": "Codex remote proxy (do not forward)",
     "onAutoForward": "ignore"
   }
 }
 ```
 
-然后：
+完全退出并重新打开 VS Code，使用普通别名连接，在远端安装 Codex 扩展。不要在 Ports 面板手动转发 `17890`。
 
-1. 完全退出并重新打开 VS Code。
-2. 运行 **Remote-SSH: Connect to Host...**。
-3. 选择普通别名 `dev-a`。
-4. 在远端安装 Codex 扩展。
-5. 打开远端项目并执行一次真实 Codex 请求。
-
-不要在 VS Code 的 **Ports** 面板手动转发 `7890` 或 `17890`。
-
-### 1.9 首次验收
-
-在 Mac 执行：
+### 1.9 验收
 
 ```bash
 codex-proxies doctor dev-a
 ```
 
-预期包含：
+典型输出：
 
 ```text
 macOS: OK
@@ -282,112 +239,77 @@ dev-a: running
 dev-a: proxy OK (HTTP 401)
 ```
 
-最后分别验证：
+最后分别执行一次 Codex CLI 请求和 VS Code Codex 扩展请求。两条路径都成功才算完成。
 
-- `ssh dev-a` 后运行一次 Codex CLI 请求
-- VS Code Remote 连接 `dev-a` 后运行一次 Codex 扩展请求
+### 1.10 使用已有的本地 HTTP 代理
 
-只有两条路径都成功，首次配置才算完成。
+当 Mac 不能直接访问目标地址，但已有可靠的 HTTP/CONNECT 代理时，先暂停受管链路，释放内置代理端口：
 
-## 2. 增加或移除服务器
+```bash
+codex-proxies pause
+```
 
-### 2.1 增加服务器
+再编辑 `~/.config/codex-proxies/settings.conf`：
 
-假设增加 `dev-b`：
+```text
+PROXY_MODE=http-forward
+LOCAL_PROXY_HOST=::1
+LOCAL_PROXY_PORT=7890
+```
 
-1. 在 `~/.ssh/config` 添加一个不含转发指令的普通登录别名。
-2. 配置 SSH 公钥并验证非交互式登录。
-3. 启动隧道并写入服务器列表：
+然后启动外部代理并执行：
+
+```bash
+codex-proxies resume
+codex-proxies doctor
+```
+
+切换模式不会改变远端代理 URL，因此不需要重写远端环境。外部代理只需监听 Mac 回环地址；只监听 IPv4 时使用 `127.0.0.1`。
+
+## 2. 多台服务器
+
+新机器需要时先独立建立 SSH 免密登录：
+
+```bash
+ssh-key-setup dev-b DEV_B_HOST_OR_IP DEV_USER
+```
+
+然后与已有普通 SSH 别名一样，分别接入代理：
 
 ```bash
 codex-proxies add dev-b
-```
-
-4. 配置远端环境；需要自定义 CA 时增加 `--ca`：
-
-```bash
 codex-proxy-configure-remote dev-b
-```
-
-5. 安装/登录 Codex，并在 VS Code 远端安装扩展。
-6. 验收新增服务器：
-
-```bash
 codex-proxies doctor dev-b
 ```
 
-LaunchAgent 每次运行都会读取最新的 `servers.conf`，所以增加服务器后不需要重新安装或重新加载 LaunchAgent。
+每台服务器都有独立的回环网络命名空间，因此可以共同使用 `17890`。LaunchAgent 每次都会读取最新的 `servers.conf`，增加服务器后不必重新安装。
 
-### 2.2 移除服务器
-
-如果只是不再维护这台服务器的隧道：
-
-```bash
-codex-proxies remove dev-b
-```
-
-它会停止受控隧道，并从本地 `servers.conf` 删除别名，不会删除 SSH Host 或远端文件。
-
-如果还要移除脚本写入的远端环境块，应在 SSH Host 仍然有效时先执行：
+移除远端环境和本地管理记录：
 
 ```bash
 codex-proxy-configure-remote dev-b --remove
 codex-proxies remove dev-b
 ```
 
-`--remove` 会保留：
+`--remove` 不会删除 Codex 登录信息、CA、备份或其他非托管内容。
 
-- Codex 登录信息
-- `~/.codex/mac-ca.pem`
-- 原始配置备份
-
-服务器正式下线时，再按团队流程处理公钥、Codex 登录状态、CA 和 VS Code Server。不要自动删除仍可能被其他工具使用的凭据。
-
-## 3. 日常开发时怎么使用
-
-### 3.1 使用 SSH 和 Codex CLI
-
-1. 启动 Clash；不需要开启 **Allow LAN**。
-2. 直接使用普通别名登录：
+## 3. 日常使用
 
 ```bash
-ssh dev-a
-codex
-```
-
-不需要手动执行 `ssh -R`，也不需要保持额外终端窗口。退出普通 SSH Shell 不会关闭后台隧道。
-
-### 3.2 使用 VS Code Remote 和 Codex 扩展
-
-1. 运行 **Remote-SSH: Connect to Host...**。
-2. 选择普通别名，例如 `dev-a`。
-3. 打开远端项目并使用远端安装的 Codex 扩展。
-
-切换服务器时直接连接另一个普通别名即可。不要在 **Ports** 面板操作代理端口。
-
-### 3.3 常用命令
-
-```bash
-# 查看全部隧道
+# 查看与测试全部隧道
 codex-proxies status
-
-# 验证每台服务器的完整代理链路
 codex-proxies test
 
-# 只操作一台服务器
+# 只操作一台
 codex-proxies restart dev-a
 codex-proxies test dev-a
 
-# Mac 睡眠或切换网络后立即恢复
+# 睡眠或切换网络后立即重连全部链路
 codex-proxies restart
 codex-proxies test
 ```
 
-### 3.4 自动恢复和暂停
-
-LaunchAgent 在登录时运行，并每 60 秒执行一次 `ensure`。隧道断开后会自动重建。
-
-因此单独运行 `codex-proxies stop` 只是暂时停止；后台任务可能在下一轮检查时重新启动它。需要暂停全部隧道和自动恢复时使用：
+`stop` 只暂时停止隧道，自动恢复可能在下一轮重建。需要同时停用自动恢复、本地代理和所有隧道：
 
 ```bash
 codex-proxies pause
@@ -399,224 +321,129 @@ codex-proxies pause
 codex-proxies resume
 ```
 
-### 3.5 修改端口
+修改 `settings.conf` 后执行 `codex-proxies restart`。如果修改 `REMOTE_PROXY_PORT`，还要逐台重新运行 `codex-proxy-configure-remote`，并同步修改 VS Code 的端口忽略设置。
 
-编辑：
+## 4. 排查
 
-```text
-~/.config/codex-proxies/settings.conf
-```
-
-支持的配置项见 [`config/settings.example.conf`](config/settings.example.conf)。修改后执行：
-
-```bash
-codex-proxies restart
-```
-
-如果修改了远端端口，还必须重新配置每台服务器：
-
-```bash
-codex-proxy-configure-remote dev-a
-```
-
-并同步修改 VS Code 的端口忽略设置。
-
-## 4. 异常检查、常见问题及解决方案
-
-### 4.1 一条命令做完整诊断
+### 4.1 完整诊断
 
 ```bash
 codex-proxies doctor
 ```
 
-它会检查：
+它会检查 Mac、配置的本地 HTTP 代理、SSH Host、密钥登录、Control Socket 和每台服务器的完整 HTTPS 链路。
 
-1. 本机是否为 macOS。
-2. 本地 HTTP 代理是否可用。
-3. SSH Host 是否误带转发配置。
-4. 密钥登录是否可用。
-5. 隧道 Control Socket 是否在线。
-6. 每台服务器能否通过 `127.0.0.1:17890` 收到 OpenAI HTTP 响应。
-
-### 4.2 按层手动检查
+按层检查：
 
 ```bash
-# 1. Mac 本地代理
+# Mac 直接出口
+curl --noproxy '*' -sS --max-time 12 \
+  -o /dev/null -w 'HTTP %{http_code}\n' \
+  https://api.openai.com/v1/models
+
+# Mac 本地代理监听
 lsof -nP -iTCP:7890 -sTCP:LISTEN
 
-# 2. 隧道进程
+# 隧道与服务器监听
 codex-proxies status
-
-# 3. 服务器监听端口
 ssh dev-a 'ss -lntp | grep :17890'
 
-# 4. 完整网络链路
+# 完整链路
 codex-proxies test dev-a
-
-# 5. Codex CLI
-ssh dev-a 'codex --version && codex login status'
 ```
 
-LaunchAgent 日志：
+日志：
 
 ```bash
-tail -n 100 ~/Library/Logs/codex-proxies.log
+tail -n 100 ~/Library/Logs/codex-direct-http-proxy.error.log
 tail -n 100 ~/Library/Logs/codex-proxies.error.log
 ```
 
-### 4.3 `Too many open files`
+### 4.2 `running` 但 `test` 失败
 
-这通常是端口转发循环，不应先通过提高 `ulimit -n` 掩盖。
+`running` 只证明 SSH Control Socket 存在。依次检查：
+
+- `direct-http`：Mac 的直接出口、`/usr/bin/python3` 和本地代理错误日志
+- `http-forward`：外部 HTTP 代理是否监听配置的地址和端口
+- Mac 是否刚切换网络或从睡眠恢复
+- 自定义 CA 是否有效
+- 服务器是否安装 `curl`
+
+```bash
+codex-proxies restart dev-a
+codex-proxies test dev-a
+```
+
+### 4.3 远端端口被占用
+
+出现 `remote port forwarding failed for listen port 17890` 时：
+
+```bash
+codex-proxies restart dev-a
+ssh dev-a 'ss -lntp | grep :17890'
+```
+
+确认进程身份后停止旧隧道管理器。不要直接结束不明进程，也不要让两套工具同时占用 `17890`。
+
+### 4.4 `Too many open files`
+
+这通常是错误的双向端口转发形成循环，不应先提高 `ulimit -n`。
 
 ```bash
 codex-proxies pause
-lsof -nP -iTCP:7890 -sTCP:LISTEN
+lsof -nP -iTCP:17890 -sTCP:LISTEN
 ```
 
-正常情况下，`7890` 只应由 Clash 或所选代理客户端监听。如果看到 VS Code 或 `Code Helper`：
+Mac 本机不应监听 `17890`；它只应出现在服务器回环地址。如果看到 VS Code 或 Code Helper：
 
-1. 确认 VS Code 将 `7890` 和 `17890` 设置为 `onAutoForward: ignore`。
-2. 在 **Ports** 面板停止这两个端口的手动转发。
-3. 完全关闭相关 Remote SSH 窗口。
-4. 确认普通 SSH Host 不含任何转发指令。
-5. 重新打开 VS Code，然后执行：
+1. 让 VS Code 忽略 `17890` 和 `7890`。
+2. 停止 Ports 面板中的手动转发。
+3. 确认普通 SSH Host 不含任何转发指令。
+4. 重新连接后执行 `codex-proxies resume` 和 `codex-proxies doctor`。
 
-```bash
-codex-proxies resume
-codex-proxies doctor
-```
-
-不要再运行旧式命令：
+不要再运行会制造回路的旧式命令：
 
 ```bash
 ssh -R 7890:127.0.0.1:7890 dev-a
 ```
 
-### 4.4 `remote port forwarding failed for listen port 17890`
-
-通常是旧隧道或其他进程占用了远端端口：
-
-```bash
-codex-proxies restart dev-a
-ssh dev-a 'ss -lntp | grep :17890'
-```
-
-先确认监听进程身份，不要直接结束不明进程。如果另一套隧道管理器仍在运行，应先停止旧管理器；两套工具不能同时占用同一台服务器的 `17890`。
-
-### 4.5 `running` 但 `test` 失败
-
-`running` 只表示 SSH Control Socket 存在，不代表代理出口一定正常。依次检查：
-
-- Clash 是否仍运行。
-- Clash 是否仍监听 `::1:7890`。
-- Mac 是否刚切换网络或从睡眠恢复。
-- 自定义 CA 是否过期。
-- 服务器是否安装 `curl`。
-
-快速恢复：
-
-```bash
-codex-proxies restart dev-a
-codex-proxies test dev-a
-```
-
-### 4.6 SSH 或 VS Code Remote 无法连接
-
-先绕开所有转发，仅检查基础 SSH：
+### 4.5 基础 SSH 或 VS Code 失败
 
 ```bash
 ssh -o ClearAllForwardings=yes -vvv dev-a
 ```
 
-基础 SSH 失败通常与 Clash/Codex 代理无关，应检查服务器地址、SSH 端口、安全组、防火墙、用户名和私钥权限。
+如果基础 SSH 失败，应检查地址、端口、防火墙、用户名和私钥权限。命令行成功但 VS Code 失败时，查看 Remote - SSH 输出，并确认连接的是普通别名。
 
-命令行 SSH 成功但 VS Code 失败时，查看 **Remote - SSH** 输出日志，并确认选择的是普通别名。
-
-### 4.7 CLI 可用，但 VS Code Codex 扩展无法联网
-
-检查：
-
-1. Codex 扩展安装在 SSH 远端，而不是只安装在 Mac。
-2. `~/.bashrc` 的托管代理块位于非交互式提前返回语句之前。
-3. Zsh 用户使用的是 `~/.zshenv`。
-4. 已完全关闭并重新连接远端窗口。
-5. `codex-proxies test dev-a` 成功。
-
-可以重新幂等执行：
+CLI 可用但扩展失败时，确认扩展安装在远端、托管环境块位于 Shell 的非交互式提前返回之前，然后完全关闭并重新连接远端窗口。可再次幂等执行：
 
 ```bash
 codex-proxy-configure-remote dev-a
 ```
 
-### 4.8 证书错误
+### 4.6 卸载
 
-```bash
-ssh dev-a '
-  test -r "$HOME/.codex/mac-ca.pem" &&
-  head -n 1 "$HOME/.codex/mac-ca.pem" &&
-  env | grep -E "CODEX_CA_CERTIFICATE|NODE_EXTRA_CA_CERTS|SSL_CERT_FILE"
-'
-```
-
-PEM 第一行应为：
-
-```text
------BEGIN CERTIFICATE-----
-```
-
-重新上传并配置：
-
-```bash
-codex-proxy-configure-remote dev-a --ca "$HOME/mac-ca.pem"
-```
-
-### 4.9 卸载
-
-卸载工具和 LaunchAgent，但保留服务器列表及设置：
+仅卸载本地命令和两个 LaunchAgent，保留配置：
 
 ```bash
 codex-proxy-uninstall
 ```
 
-连同本地配置和日志一起清理：
+连配置和日志一起清理：
 
 ```bash
 codex-proxy-uninstall --purge
 ```
 
-卸载脚本不会自动清理服务器。需要时先逐台执行：
-
-```bash
-codex-proxy-configure-remote dev-a --remove
-```
-
-### 4.10 安全边界
-
-- `servers.conf` 只保存 SSH 别名，不保存地址、用户名或密码。
-- 远端代理只绑定 `127.0.0.1`，不要改成 `0.0.0.0`。
-- 不要提交 SSH 私钥、`~/.codex/auth.json`、CA 文件或真实环境配置。
-- 不要把密码写进脚本、README、Issue 或 CI Secret 以外的仓库文件。
-- 分享日志前先检查服务器名、路径、token 和内部地址。
-- 优先使用普通开发用户，并按需使用 `sudo`。
-
-### 4.11 参考资料
-
-- [Codex 环境变量](https://learn.chatgpt.com/docs/config-file/environment-variables)
-- [Codex 身份认证](https://learn.chatgpt.com/docs/auth)
-- [Codex CLI](https://learn.chatgpt.com/docs/codex/cli)
-- [Codex IDE 扩展](https://learn.chatgpt.com/docs/codex/ide)
-- [VS Code Remote SSH](https://code.visualstudio.com/docs/remote/ssh)
-- [VS Code 网络与代理](https://code.visualstudio.com/docs/setup/network)
+卸载不会修改服务器，也不会删除 `ssh-key-setup` 已写入 `~/.ssh/config` 的 Host 块或服务器上的公钥。需要时应先逐台运行 `codex-proxy-configure-remote dev-a --remove`；SSH Host 块和 `authorized_keys` 中的公钥应按实际使用情况分别手动移除。
 
 ## 仓库开发
-
-运行本地测试：
 
 ```bash
 make test
 ```
 
-测试使用隔离的临时 HOME 和伪造的 SSH/Curl/launchctl，不会连接真实服务器，也不会修改当前用户配置。GitHub Actions 在 `macos-latest` 上执行同一套测试。
+测试使用隔离的临时 HOME 和伪造的 SSH、curl、scp、launchctl，不连接真实服务器，也不修改当前用户配置。
 
 ## License
 

@@ -1,0 +1,9 @@
+#!/bin/sh
+
+set -u
+
+if [ -n "${FAKE_SSH_COPY_ID_LOG:-}" ]; then
+    printf '%s\n' "$*" >> "$FAKE_SSH_COPY_ID_LOG"
+fi
+
+exit 0

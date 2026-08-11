@@ -2,11 +2,11 @@
   // Merge this object into the macOS VS Code user settings.json.
   "remote.portsAttributes": {
     "7890": {
-      "label": "Local proxy (do not forward)",
+      "label": "Codex local HTTP proxy (do not forward)",
       "onAutoForward": "ignore"
     },
     "17890": {
-      "label": "Codex reverse proxy (do not forward)",
+      "label": "Codex remote proxy (do not forward)",
       "onAutoForward": "ignore"
     }
   }

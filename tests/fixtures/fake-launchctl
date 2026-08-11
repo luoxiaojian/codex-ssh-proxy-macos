@@ -2,18 +2,34 @@
 
 set -u
 
-STATE_FILE="${FAKE_LAUNCHCTL_STATE:?FAKE_LAUNCHCTL_STATE is required}"
+STATE_DIR="${FAKE_LAUNCHCTL_STATE:?FAKE_LAUNCHCTL_STATE is required}"
 action="${1:-}"
+
+mkdir -p "$STATE_DIR"
+
+state_name() {
+    value="$1"
+    name=${value##*/}
+    name=${name%.plist}
+    printf '%s/%s\n' "$STATE_DIR" "$name"
+}
 
 case "$action" in
     print)
-        [ -e "$STATE_FILE" ]
+        state_file=$(state_name "${2:-}")
+        [ -e "$state_file" ]
         ;;
-    bootstrap|kickstart)
-        : > "$STATE_FILE"
+    bootstrap)
+        state_file=$(state_name "${3:-}")
+        : > "$state_file"
+        ;;
+    kickstart)
+        state_file=$(state_name "${3:-${2:-}}")
+        : > "$state_file"
         ;;
     bootout)
-        rm -f "$STATE_FILE"
+        state_file=$(state_name "${3:-${2:-}}")
+        rm -f "$state_file"
         ;;
     *)
         exit 2
