@@ -4,5 +4,5 @@ if [ -n "${FAKE_CURL_LOG:-}" ]; then
     printf '%s\n' "$*" >> "$FAKE_CURL_LOG"
 fi
 
-echo "401"
-exit 0
+printf '%s\n' "${FAKE_CURL_RESULT:-HTTP=401 CONNECT=200 TLS=0}"
+exit "${FAKE_CURL_EXIT:-0}"

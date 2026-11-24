@@ -40,6 +40,9 @@ for script in \
     "$REPO_DIR/scripts/configure-remote.sh" \
     "$REPO_DIR/scripts/ssh-key-setup.sh" \
     "$REPO_DIR/scripts/uninstall.sh" \
+    "$REPO_DIR/libexec/codex-proxies/probe-https.sh" \
+    "$REPO_DIR/tests/handover.sh" \
+    "$REPO_DIR/tests/fixtures/fake-ss" \
     "$REPO_DIR/libexec/codex-proxies/remote-setup.sh" \
     "$REPO_DIR/libexec/codex-proxies/remote-cleanup.sh" \
     "$REPO_DIR/tests/fixtures/fake-ssh" \
@@ -207,13 +210,23 @@ if ssh-key-setup preserved replacement.invalid developer \
 fi
 assert_contains "$TEST_ROOT/ssh-key-setup-collision.out" "SSH Host already exists"
 
+echo "Read-only handover and HTTPS probe"
+( . "$REPO_DIR/tests/handover.sh" )
+
 echo "5. Server lifecycle"
 codex-proxies add dev-a
 assert_contains "$HOME/.config/codex-proxies/servers.conf" "dev-a"
 assert_contains "$FAKE_SSH_LOG" "-R 127.0.0.1:17890:[::1]:7890 dev-a"
 codex-proxies status dev-a
 codex-proxies test dev-a
+if FAKE_CURL_RESULT='HTTP=403 CONNECT=200 TLS=0' codex-proxies test dev-a >/dev/null 2>&1; then
+    fail "remote test accepted a denied API response"
+fi
 codex-proxies doctor dev-a
+if codex-proxies preflight dev-a > "$TEST_ROOT/active-preflight.out" 2>&1; then
+    fail "preflight reported an already managed alias ready to take over"
+fi
+assert_contains "$TEST_ROOT/active-preflight.out" "already managed by this Mac"
 assert_contains "$FAKE_CURL_LOG" "--proxy http://[::1]:7890"
 
 codex-proxies pause
@@ -322,6 +335,9 @@ HOME="$ZSH_HOME" SHELL=/bin/zsh \
 
 echo "9. Remote wrapper with fake transport"
 codex-proxy-configure-remote dev-a
+if FAKE_CURL_RESULT='HTTP=401 CONNECT=000 TLS=0' codex-proxy-configure-remote dev-a >/dev/null 2>&1; then
+    fail "remote setup accepted a response that bypassed the proxy"
+fi
 assert_contains "$FAKE_SSH_LOG" "sh -s -- 17890 auto"
 codex-proxy-configure-remote dev-a --remove
 
@@ -337,6 +353,7 @@ codex-proxy-uninstall
 [ ! -e "$HOME/.local/bin/ssh-key-setup" ] || fail "uninstall left ssh-key-setup"
 [ ! -e "$HOME/.local/libexec/codex-proxies/direct-http-proxy.py" ] || \
     fail "uninstall left direct-http-proxy.py"
+[ ! -e "$HOME/.local/libexec/codex-proxies/probe-https.sh" ] || fail "uninstall left probe"
 [ ! -e "$HOME/Library/LaunchAgents/io.github.codex-direct-http-proxy.plist" ] || \
     fail "uninstall left the local proxy LaunchAgent"
 assert_file "$HOME/.config/codex-proxies/settings.conf"

@@ -40,7 +40,9 @@
 
 旧版 `settings.conf` 没有 `PROXY_MODE` 时仍按 `http-forward` 解释，升级不会静默切断已有代理。新安装使用 `direct-http`。
 
-补充资料：[设计说明](docs/design.md) · [迁移说明](docs/migration.md) · [安全说明](SECURITY.md)
+换一台常开的 Mac，或接手已有连接问题？先读 **[Mac mini 隧道运维交接手册](docs/mac-mini-runbook.md)**：包含只读预检、逐台切换与回退、证书/扩展故障和慢下载复用。
+
+补充资料：[设计说明](docs/design.md) · [旧方案迁移](docs/migration.md) · [安全说明](SECURITY.md)
 
 ## 1. 第一次配置
 
@@ -130,13 +132,13 @@ ssh -G dev-a | grep -E '^(localforward|remoteforward|dynamicforward)'
 内置代理使用 socket 直接连接目标，不读取 `HTTP_PROXY`、`HTTPS_PROXY` 或 macOS 的 HTTP 代理设置。先绕过环境代理检查默认路由：
 
 ```bash
-curl -sS --max-time 12 \
+curl -q -sS --max-time 12 \
   --noproxy '*' \
   -o /dev/null -w 'HTTP %{http_code}\n' \
   https://api.openai.com/v1/models
 ```
 
-未携带凭据时返回 `401` 是正常的；关键是收到 HTTP 状态码，而不是连接拒绝或超时。
+此端点未携带凭据时预期返回 `401`。例如 `403` 表示能得到 HTTP 响应，但访问被拒绝，不能据此验收出口。
 
 如果失败，请先恢复 Mac 的直接/VPN 路由，或使用后文的 `http-forward`。这些脚本不会实现 VMess、VLESS、Trojan 或 Shadowsocks 等协议。
 
@@ -145,7 +147,8 @@ curl -sS --max-time 12 \
 确认 `ssh dev-a` 可以免密登录后，代理工具仍按原来的清晰边界分别执行：
 
 ```bash
-codex-proxies add dev-a
+# 只读预检通过后，才登记并建立隧道
+codex-proxies preflight dev-a && codex-proxies add dev-a
 codex-proxies status dev-a
 ```
 
@@ -188,11 +191,12 @@ codex-proxy-configure-remote dev-a --shell zsh
 只有网络存在 TLS 解密、企业根证书或 Codex 明确报告证书错误时才需要自定义 CA。
 
 ```bash
-security find-certificate -a -p > "$HOME/mac-ca.pem"
-codex-proxy-configure-remote dev-a --ca "$HOME/mac-ca.pem"
+openssl x509 -in "$HOME/company-root.pem" -noout -sha256 -fingerprint -dates
+# 与管理员通过独立渠道给出的指纹匹配后，仅上传获准的公开根证书
+codex-proxy-configure-remote dev-a --ca "$HOME/company-root.pem"
 ```
 
-CA 会保存到服务器的 `~/.codex/mac-ca.pem`，并配置 `CODEX_CA_CERTIFICATE`、`SSL_CERT_FILE` 和 `NODE_EXTRA_CA_CERTS`。不要把 PEM 放进仓库。
+CA 会保存到服务器的 `~/.codex/mac-ca.pem`，并配置 `CODEX_CA_CERTIFICATE`、`SSL_CERT_FILE` 和 `NODE_EXTRA_CA_CERTS`。不要导出整个钥匙串，不要上传含私钥的 PEM，也不要把证书放进仓库。
 
 ### 1.8 Codex 与 VS Code Remote
 
@@ -376,11 +380,11 @@ codex-proxies test dev-a
 
 ### 4.3 远端端口被占用
 
-出现 `remote port forwarding failed for listen port 17890` 时：
+出现 `remote port forwarding failed for listen port 17890` 时，先查监听，再决定是否重建：
 
 ```bash
-codex-proxies restart dev-a
-ssh dev-a 'ss -lntp | grep :17890'
+codex-proxies status dev-a
+ssh -o ClearAllForwardings=yes dev-a "ss -H -ltnp 'sport = :17890'"
 ```
 
 确认进程身份后停止旧隧道管理器。不要直接结束不明进程，也不要让两套工具同时占用 `17890`。

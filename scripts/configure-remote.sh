@@ -7,6 +7,7 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PREFIX_DIR=$(dirname -- "$SCRIPT_DIR")
 REMOTE_SETUP="$PREFIX_DIR/libexec/codex-proxies/remote-setup.sh"
 REMOTE_CLEANUP="$PREFIX_DIR/libexec/codex-proxies/remote-cleanup.sh"
+HTTPS_PROBE="$PREFIX_DIR/libexec/codex-proxies/probe-https.sh"
 
 CONFIG_DIR="${CODEX_PROXIES_CONFIG_DIR:-$HOME/.config/codex-proxies}"
 SETTINGS_FILE="${CODEX_PROXIES_SETTINGS_FILE:-$CONFIG_DIR/settings.conf}"
@@ -111,8 +112,19 @@ case "$SHELL_MODE" in
     *) die "shell must be auto, bash, or zsh" ;;
 esac
 
-if [ -n "$CA_FILE" ] && [ ! -r "$CA_FILE" ]; then
-    die "CA file is not readable: $CA_FILE"
+if [ -n "$CA_FILE" ]; then
+    [ -f "$CA_FILE" ] && [ -r "$CA_FILE" ] || die "CA file is not a readable file"
+    # Reject keys and unrelated material *before* any SSH or upload. This
+    # checks the PEM envelope, not the issuer, CA role or trusted fingerprint.
+    LC_ALL=C awk '
+        { sub(/\r$/, "") }
+        !inside && /^-----BEGIN CERTIFICATE-----$/ { inside=1; data=0; next }
+        inside && data && /^-----END CERTIFICATE-----$/ { inside=0; certs++; next }
+        inside && /^[A-Za-z0-9+\/=]+$/ { data=1; next }
+        !inside && /^[[:space:]]*$/ { next }
+        { bad=1; exit }
+        END { exit (bad || inside || !certs) }
+    ' "$CA_FILE" || die "--ca requires certificate-only PEM; check for private keys or other content"
 fi
 
 if [ "$REMOVE_MODE" -eq 1 ]; then
@@ -128,6 +140,7 @@ if [ "$REMOVE_MODE" -eq 1 ]; then
 fi
 
 [ -r "$REMOTE_SETUP" ] || die "remote setup payload not found: $REMOTE_SETUP"
+[ -r "$HTTPS_PROBE" ] || die "remote HTTPS probe not found: $HTTPS_PROBE"
 
 echo "Checking key login to $SERVER..."
 "$SSH_BIN" \
@@ -158,40 +171,14 @@ echo "Installing managed proxy environment..."
     -o ConnectTimeout=10 \
     "$SERVER" "sh -s -- $REMOTE_PROXY_PORT $SHELL_MODE" < "$REMOTE_SETUP"
 
-remote_test='port=$1
-if [ -r "$HOME/.codex/mac-ca.pem" ]; then
-    code=$(curl -sS --max-time 15 \
-        --proxy "http://127.0.0.1:$port" \
-        --cacert "$HOME/.codex/mac-ca.pem" \
-        -o /dev/null -w "%{http_code}" \
-        https://api.openai.com/v1/models) || exit 10
-else
-    code=$(curl -sS --max-time 15 \
-        --proxy "http://127.0.0.1:$port" \
-        -o /dev/null -w "%{http_code}" \
-        https://api.openai.com/v1/models) || exit 10
-fi
-printf "CODEX_PROXY_HTTP=%s\n" "$code"'
-
 echo "Testing the remote proxy..."
-if output=$(printf '%s\n' "$remote_test" | "$SSH_BIN" \
+if output=$("$SSH_BIN" -T \
     -o BatchMode=yes \
     -o ClearAllForwardings=yes \
     -o ConnectTimeout=10 \
-    "$SERVER" "sh -s -- $REMOTE_PROXY_PORT"); then
-    code=$(printf '%s\n' "$output" | awk -F= \
-        '$1 == "CODEX_PROXY_HTTP" { value = $2 } END { print value }')
-    case "$code" in
-        407)
-            die "$SERVER proxy authentication is required (HTTP 407)"
-            ;;
-        [1-4][0-9][0-9])
-            echo "$SERVER: proxy OK (HTTP $code)"
-            ;;
-        *)
-            die "$SERVER returned no valid HTTP response"
-            ;;
-    esac
+    "$SERVER" "sh -s -- remote http://127.0.0.1:$REMOTE_PROXY_PORT" < "$HTTPS_PROBE") &&
+    printf '%s\n' "$output" | grep -Fxq 'CODEX_PROXY_HTTP=401'; then
+    echo "$SERVER: proxy OK (HTTP 401)"
 else
     die "remote proxy test failed; run codex-proxies doctor $SERVER"
 fi

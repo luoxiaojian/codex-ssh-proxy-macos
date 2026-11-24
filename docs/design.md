@@ -72,7 +72,8 @@ remote :17890 -> SSH -> existing local HTTP/CONNECT proxy :7890
 - 原子目录锁会序列化管理操作；启动前会删除确认失效的陈旧 socket。
 - `pause` 同时停止两个 LaunchAgent 和全部隧道；`resume` 按依赖顺序恢复。
 - `doctor` 检查本地 HTTP 代理，再检查 SSH 和远端完整链路。
-- `test` 接受 `1xx` 到 `4xx` 响应；未认证 API 的 `401` 足以证明 DNS、TCP、代理和 TLS 链路正常。
+- `preflight` 可在登记别名前检查：不取操作锁、不写清单、不申请转发，以独立 SSH 连接查询 Linux 的目标 TCP 监听端口。它用于交接，不是对活动隧道的健康检查。
+- 本地诊断、`test` 与远端配置验收共用同一 HTTPS 探针：禁用 curlrc、强制使用指定代理，同时要求 curl 成功、CONNECT 2xx、TLS 校验结果为 0、固定 API 返回匿名访问预期的 401。只有实际 CLI/IDE 请求才能验证账号可用。
 
 ## 配置边界
 

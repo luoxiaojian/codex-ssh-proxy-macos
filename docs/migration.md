@@ -1,5 +1,7 @@
 # 从旧方案迁移
 
+如果只是把**同一套管理器**从工作电脑交给常开的 Mac mini，不需要清理远端环境。请使用 [Mac mini 接管与回退手册](mac-mini-runbook.md)，不要在仍服务的主机上执行本页的卸载步骤。
+
 不要让旧隧道管理器和本仓库同时监听服务器的同一端口，否则会出现：
 
 ```text
@@ -14,7 +16,7 @@ remote port forwarding failed for listen port 17890
 4. 确认服务器旧监听消失：
 
 ```bash
-ssh YOUR_ALIAS 'ss -lntp | grep :17890 || true'
+ssh -o ClearAllForwardings=yes YOUR_ALIAS "ss -H -ltn 'sport = :17890'"
 ```
 
 5. 安装、添加并配置：
@@ -33,12 +35,12 @@ codex-proxies doctor YOUR_ALIAS
 旧 `settings.conf` 没有 `PROXY_MODE` 时会继续使用 `http-forward`，不会在升级后自动抢占 Clash 的监听端口。迁移前先确认 Mac 默认路由或 VPN 可以直接访问目标：
 
 ```bash
-curl --noproxy '*' -sS --max-time 12 \
+curl -q --noproxy '*' -sS --max-time 12 \
   -o /dev/null -w 'HTTP %{http_code}\n' \
   https://api.openai.com/v1/models
 ```
 
-收到 `401` 等有效 HTTP 状态码后：
+收到预期的未认证 `401` 后：
 
 1. 拉取新版仓库。
 2. 编辑 `~/.config/codex-proxies/settings.conf`：

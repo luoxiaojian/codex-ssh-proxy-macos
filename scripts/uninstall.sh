@@ -56,6 +56,7 @@ rm -f \
     "$BIN_DIR/codex-proxy-uninstall" \
     "$LIBEXEC_DIR/remote-setup.sh" \
     "$LIBEXEC_DIR/remote-cleanup.sh" \
+    "$LIBEXEC_DIR/probe-https.sh" \
     "$LIBEXEC_DIR/direct-http-proxy.py" \
     "$PLIST_PATH" \
     "$LOCAL_PROXY_PLIST_PATH"

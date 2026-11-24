@@ -80,6 +80,7 @@ chmod 700 "$CONFIG_DIR"
 /usr/bin/install -m 0755 "$REPO_DIR/scripts/uninstall.sh" "$BIN_DIR/codex-proxy-uninstall"
 /usr/bin/install -m 0755 "$REPO_DIR/libexec/codex-proxies/remote-setup.sh" "$LIBEXEC_DIR/remote-setup.sh"
 /usr/bin/install -m 0755 "$REPO_DIR/libexec/codex-proxies/remote-cleanup.sh" "$LIBEXEC_DIR/remote-cleanup.sh"
+/usr/bin/install -m 0644 "$REPO_DIR/libexec/codex-proxies/probe-https.sh" "$LIBEXEC_DIR/probe-https.sh"
 /usr/bin/install -m 0755 "$REPO_DIR/libexec/codex-proxies/direct-http-proxy.py" "$LIBEXEC_DIR/direct-http-proxy.py"
 
 # Remove the short-lived, proxy-coupled onboarding command from earlier builds.

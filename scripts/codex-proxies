@@ -4,6 +4,8 @@ set -u
 umask 077
 
 PROGRAM="${0##*/}"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+HTTPS_PROBE="$SCRIPT_DIR/../libexec/codex-proxies/probe-https.sh"
 CONFIG_DIR="${CODEX_PROXIES_CONFIG_DIR:-$HOME/.config/codex-proxies}"
 SETTINGS_FILE="${CODEX_PROXIES_SETTINGS_FILE:-$CONFIG_DIR/settings.conf}"
 SERVERS_FILE="${CODEX_PROXIES_SERVERS_FILE:-$CONFIG_DIR/servers.conf}"
@@ -26,7 +28,6 @@ PROXY_MODE="http-forward"
 CONNECT_TIMEOUT="10"
 SERVER_ALIVE_INTERVAL="50"
 SERVER_ALIVE_COUNT_MAX="3"
-TEST_URL="https://api.openai.com/v1/models"
 
 SERVER_LIST=""
 LOCK_DIR="$STATE_DIR/operation.lock"
@@ -48,6 +49,7 @@ die() {
 usage() {
     /bin/cat <<'EOF'
 Usage:
+  codex-proxies preflight SSH_ALIAS    # check before taking over; no changes
   codex-proxies add SSH_ALIAS
   codex-proxies remove SSH_ALIAS
   codex-proxies start [SSH_ALIAS ...]
@@ -361,55 +363,23 @@ status_one() {
 
 test_one() {
     server="$1"
-    output_file="$STATE_DIR/test-$server-$$.out"
 
     if ! is_running "$server"; then
         warn "$server: tunnel is not running"
         return 1
     fi
 
-    remote_script='port=$1
-if [ -r "$HOME/.codex/mac-ca.pem" ]; then
-    code=$(curl -sS --max-time 15 \
-        --proxy "http://127.0.0.1:$port" \
-        --cacert "$HOME/.codex/mac-ca.pem" \
-        -o /dev/null -w "%{http_code}" \
-        https://api.openai.com/v1/models) || exit 10
-else
-    code=$(curl -sS --max-time 15 \
-        --proxy "http://127.0.0.1:$port" \
-        -o /dev/null -w "%{http_code}" \
-        https://api.openai.com/v1/models) || exit 10
-fi
-printf "CODEX_PROXY_HTTP=%s\n" "$code"'
-
-    if ! printf '%s\n' "$remote_script" | "$SSH_BIN" \
+    if output=$("$SSH_BIN" -T \
         -o BatchMode=yes \
         -o ClearAllForwardings=yes \
         -o ConnectTimeout="$CONNECT_TIMEOUT" \
-        "$server" "sh -s -- $REMOTE_PROXY_PORT" > "$output_file"; then
-        /bin/rm -f "$output_file"
-        warn "$server: proxy test failed"
-        return 1
+        "$server" "sh -s -- remote http://127.0.0.1:$REMOTE_PROXY_PORT" < "$HTTPS_PROBE") &&
+        printf '%s\n' "$output" | grep -Fxq 'CODEX_PROXY_HTTP=401'; then
+        say "$server: proxy OK (HTTP 401)"
+        return 0
     fi
-
-    code=$("$AWK_BIN" -F= '$1 == "CODEX_PROXY_HTTP" { value = $2 } END { print value }' "$output_file")
-    /bin/rm -f "$output_file"
-
-    case "$code" in
-        407)
-            warn "$server: proxy authentication is required (HTTP 407)"
-            return 1
-            ;;
-        [1-4][0-9][0-9])
-            say "$server: proxy OK (HTTP $code)"
-            return 0
-            ;;
-        *)
-            warn "$server: proxy returned no valid HTTP response"
-            return 1
-            ;;
-    esac
+    warn "$server: remote HTTPS proxy test failed"
+    return 1
 }
 
 doctor_local() {
@@ -432,21 +402,62 @@ doctor_local() {
         failed=1
     fi
 
-    if code=$("$CURL_BIN" -sS --max-time 12 \
-        --proxy "$(local_proxy_url)" \
-        -o /dev/null -w '%{http_code}' \
-        "$TEST_URL"); then
-        case "$code" in
-            407) warn "local proxy requires authentication (HTTP 407)"; failed=1 ;;
-            [1-4][0-9][0-9]) say "local proxy: OK (HTTP $code)" ;;
-            *) warn "local proxy returned no valid HTTP response"; failed=1 ;;
-        esac
+    if CODEX_PROXIES_CURL_BIN="$CURL_BIN" sh "$HTTPS_PROBE" local "$(local_proxy_url)" >/dev/null; then
+        say "local proxy: OK (HTTP 401)"
     else
-        warn "local proxy is unavailable at $(local_proxy_url)"
+        warn "local proxy check failed at $(local_proxy_url)"
         failed=1
     fi
 
     return "$failed"
+}
+
+fresh_ssh() {
+    "$SSH_BIN" -T -o BatchMode=yes -o PreferredAuthentications=publickey \
+        -o ControlPath=none -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no \
+        -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o AddKeysToAgent=no \
+        -o PermitLocalCommand=no -o ConnectTimeout="$CONNECT_TIMEOUT" "$@"
+}
+
+preflight_one() {
+    target=$1
+    preflight_failed=0
+    doctor_local || preflight_failed=1
+    assert_clean_ssh_alias "$target" || return 1
+    if is_running "$target"; then
+        warn "$target: already managed by this Mac; use doctor for an active tunnel"
+        return 1
+    fi
+
+    # A new connection proves key login on *this* Mac. Never request a forward
+    # or treat a missing ss / failed query / forced SSH command as a free port.
+    if ! report=$(fresh_ssh "$target" "sh -s -- $REMOTE_PROXY_PORT" <<'REMOTE'
+if ! listeners=$(LC_ALL=C ss -H -ltn "sport = :$1" 2>/dev/null); then
+    echo 'CODEX_PROXY_PORT=unknown'
+elif [ -n "$listeners" ]; then
+    echo 'CODEX_PROXY_PORT=busy'
+else
+    echo 'CODEX_PROXY_PORT=free'
+fi
+REMOTE
+    ); then
+        warn "$target: fresh SSH connection failed; check host key and non-interactive login"
+        return 1
+    fi
+    say "$target: fresh SSH connection OK"
+    port_state=$(printf '%s\n' "$report" | "$AWK_BIN" -F= '
+        $1 == "CODEX_PROXY_PORT" { count++; state=$0 }
+        END { if (count == 1) print state }
+    ')
+    case "$port_state" in
+        CODEX_PROXY_PORT=free)
+            say "$target: remote TCP port $REMOTE_PROXY_PORT is free"
+            return "$preflight_failed" ;;
+        CODEX_PROXY_PORT=busy)
+            warn "$target: remote TCP port $REMOTE_PROXY_PORT is occupied; identify its owner before takeover" ;;
+        *) warn "$target: cannot verify remote TCP port $REMOTE_PROXY_PORT; check Linux ss (iproute2)" ;;
+    esac
+    return 1
 }
 
 doctor_one() {
@@ -459,11 +470,7 @@ doctor_one() {
         failed=1
     fi
 
-    if "$SSH_BIN" \
-        -o BatchMode=yes \
-        -o ClearAllForwardings=yes \
-        -o ConnectTimeout="$CONNECT_TIMEOUT" \
-        "$server" true >/dev/null 2>&1; then
+    if fresh_ssh -n "$server" true >/dev/null 2>&1; then
         say "$server: key login OK"
     else
         warn "$server: non-interactive key login failed"
@@ -652,6 +659,12 @@ main() {
     esac
 
     load_settings
+    if [ "$action" = preflight ]; then
+        [ "$#" -eq 1 ] || die "preflight requires exactly one SSH alias"
+        validate_alias "$1"
+        preflight_one "$1"
+        return $?
+    fi
     prepare_state_dir
     acquire_lock
     load_servers
