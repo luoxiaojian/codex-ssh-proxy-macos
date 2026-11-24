@@ -86,7 +86,7 @@ cd codex-ssh-proxy-macos
 ~/Library/LaunchAgents/io.github.codex-ssh-proxy.plist
 ```
 
-两个 LaunchAgent 分别负责本地代理存活和每 60 秒恢复 SSH 隧道。安装器本身不会修改 `~/.ssh/config`，也不会覆盖已有的 `settings.conf` 或 `servers.conf`；只有显式运行独立的 `ssh-key-setup` 才会添加或更新它自己的 SSH Host 块。
+两个 LaunchAgent 分别负责本地代理存活和 SSH 隧道恢复。隧道代理运行常驻 supervisor，每隔 `RECOVERY_INTERVAL` 秒（默认 60）检查一次；它不依赖 GUI launchd 域的 `StartInterval` 调度，因此在该域进入 on-demand-only 模式时仍能持续工作。安装器本身不会修改 `~/.ssh/config`，也不会覆盖已有的 `settings.conf` 或 `servers.conf`；只有显式运行独立的 `ssh-key-setup` 才会添加或更新它自己的 SSH Host 块。
 
 如果 `~/.local/bin` 不在 `PATH`：
 
@@ -286,7 +286,7 @@ codex-proxy-configure-remote dev-b
 codex-proxies doctor dev-b
 ```
 
-每台服务器都有独立的回环网络命名空间，因此可以共同使用 `17890`。LaunchAgent 每次都会读取最新的 `servers.conf`，增加服务器后不必重新安装。
+每台服务器都有独立的回环网络命名空间，因此可以共同使用 `17890`。Supervisor 每轮都会读取最新的 `servers.conf`，增加服务器后不必重新安装。
 
 移除远端环境和本地管理记录：
 
@@ -325,7 +325,7 @@ codex-proxies pause
 codex-proxies resume
 ```
 
-修改 `settings.conf` 后执行 `codex-proxies restart`。如果修改 `REMOTE_PROXY_PORT`，还要逐台重新运行 `codex-proxy-configure-remote`，并同步修改 VS Code 的端口忽略设置。
+修改 `settings.conf` 后执行 `codex-proxies restart`。如果修改 `RECOVERY_INTERVAL`，再执行一次 `codex-proxies resume` 以重启 supervisor；如果修改 `REMOTE_PROXY_PORT`，还要逐台重新运行 `codex-proxy-configure-remote`，并同步修改 VS Code 的端口忽略设置。
 
 ## 4. 排查
 

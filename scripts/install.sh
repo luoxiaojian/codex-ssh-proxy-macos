@@ -140,10 +140,7 @@ if [ "$INSTALL_AGENT" -eq 1 ]; then
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <dict>
-        <key>SuccessfulExit</key>
-        <false/>
-    </dict>
+    <true/>
     <key>ThrottleInterval</key>
     <integer>5</integer>
     <key>ProcessType</key>
@@ -161,6 +158,8 @@ EOF
     bootout_agent io.github.codex-direct-http-proxy "$LOCAL_PROXY_PLIST_PATH"
     if [ "$installed_mode" = "direct-http" ]; then
         "$LAUNCHCTL_BIN" bootstrap "gui/$(id -u)" "$LOCAL_PROXY_PLIST_PATH"
+        "$LAUNCHCTL_BIN" kickstart -k \
+            "gui/$(id -u)/io.github.codex-direct-http-proxy"
     fi
 
     cat > "$PLIST_PATH" <<EOF
@@ -173,7 +172,7 @@ EOF
     <key>ProgramArguments</key>
     <array>
         <string>$BIN_DIR/codex-proxies</string>
-        <string>ensure</string>
+        <string>supervise</string>
     </array>
     <key>EnvironmentVariables</key>
     <dict>
@@ -182,8 +181,10 @@ EOF
     </dict>
     <key>RunAtLoad</key>
     <true/>
-    <key>StartInterval</key>
-    <integer>60</integer>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
     <key>ProcessType</key>
     <string>Background</string>
     <key>StandardOutPath</key>
@@ -198,6 +199,7 @@ EOF
 
     bootout_agent io.github.codex-ssh-proxy "$PLIST_PATH"
     "$LAUNCHCTL_BIN" bootstrap "gui/$(id -u)" "$PLIST_PATH"
+    "$LAUNCHCTL_BIN" kickstart -k "gui/$(id -u)/io.github.codex-ssh-proxy"
 else
     bootout_agent io.github.codex-ssh-proxy "$PLIST_PATH"
     bootout_agent io.github.codex-direct-http-proxy "$LOCAL_PROXY_PLIST_PATH"

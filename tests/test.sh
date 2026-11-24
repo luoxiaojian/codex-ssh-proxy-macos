@@ -6,6 +6,10 @@ REPO_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/codex-proxy-tests.XXXXXX")
 
 cleanup() {
+    if [ -n "${SUPERVISOR_PID:-}" ]; then
+        kill -TERM "$SUPERVISOR_PID" 2>/dev/null || true
+        wait "$SUPERVISOR_PID" 2>/dev/null || true
+    fi
     rm -rf "$TEST_ROOT"
 }
 trap cleanup EXIT HUP INT TERM
@@ -126,6 +130,7 @@ export FAKE_SSH_STATE_DIR="$TEST_ROOT/fake-ssh"
 export FAKE_SSH_LOG="$TEST_ROOT/fake-ssh.log"
 export FAKE_CURL_LOG="$TEST_ROOT/fake-curl.log"
 export FAKE_LAUNCHCTL_STATE="$TEST_ROOT/fake-launchctl"
+export FAKE_LAUNCHCTL_LOG="$TEST_ROOT/fake-launchctl.log"
 export PATH="$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 mkdir -p "$HOME"
@@ -147,6 +152,16 @@ assert_file "$HOME/Library/LaunchAgents/io.github.codex-ssh-proxy.plist"
 assert_file "$HOME/Library/LaunchAgents/io.github.codex-direct-http-proxy.plist"
 plutil -lint "$HOME/Library/LaunchAgents/io.github.codex-ssh-proxy.plist" >/dev/null
 plutil -lint "$HOME/Library/LaunchAgents/io.github.codex-direct-http-proxy.plist" >/dev/null
+assert_contains "$HOME/Library/LaunchAgents/io.github.codex-ssh-proxy.plist" \
+    "<string>supervise</string>"
+assert_contains "$HOME/Library/LaunchAgents/io.github.codex-ssh-proxy.plist" \
+    "<key>KeepAlive</key>"
+assert_not_contains "$HOME/Library/LaunchAgents/io.github.codex-ssh-proxy.plist" \
+    "<key>StartInterval</key>"
+assert_contains "$FAKE_LAUNCHCTL_LOG" \
+    "kickstart -k gui/$(id -u)/io.github.codex-direct-http-proxy"
+assert_contains "$FAKE_LAUNCHCTL_LOG" \
+    "kickstart -k gui/$(id -u)/io.github.codex-ssh-proxy"
 
 INVALID_DIRECT_CONFIG="$TEST_ROOT/invalid-direct-config"
 mkdir -p "$INVALID_DIRECT_CONFIG"
@@ -238,6 +253,31 @@ codex-proxies resume
 codex-proxies status dev-a
 codex-proxies restart dev-a
 codex-proxies test dev-a
+
+SUPERVISOR_SETTINGS="$TEST_ROOT/supervisor-settings.conf"
+cp "$HOME/.config/codex-proxies/settings.conf" "$SUPERVISOR_SETTINGS"
+printf '%s\n' 'RECOVERY_INTERVAL=1' >> "$SUPERVISOR_SETTINGS"
+: > "$FAKE_SSH_LOG"
+CODEX_PROXIES_SETTINGS_FILE="$SUPERVISOR_SETTINGS" \
+    codex-proxies supervise > "$TEST_ROOT/supervisor.log" 2>&1 &
+SUPERVISOR_PID=$!
+
+attempts=0
+while :; do
+    check_count=$(awk '/-O check dev-a/ { count++ } END { print count + 0 }' \
+        "$FAKE_SSH_LOG")
+    [ "$check_count" -ge 2 ] && break
+    attempts=$((attempts + 1))
+    [ "$attempts" -lt 6 ] || fail "supervisor did not run ensure repeatedly"
+    sleep 1
+done
+
+codex-proxies status dev-a >/dev/null
+kill -TERM "$SUPERVISOR_PID"
+wait "$SUPERVISOR_PID"
+SUPERVISOR_PID=""
+assert_contains "$TEST_ROOT/supervisor.log" \
+    "automatic recovery: supervising every 1 seconds"
 
 codex-proxies add dev-b
 export FAKE_SSH_TEST_FAIL_ALIAS="dev-a"

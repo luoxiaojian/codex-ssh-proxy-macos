@@ -28,10 +28,12 @@ PROXY_MODE="http-forward"
 CONNECT_TIMEOUT="10"
 SERVER_ALIVE_INTERVAL="50"
 SERVER_ALIVE_COUNT_MAX="3"
+RECOVERY_INTERVAL="60"
 
 SERVER_LIST=""
 LOCK_DIR="$STATE_DIR/operation.lock"
 LOCK_HELD=0
+SUPERVISOR_CHILD_PID=""
 
 say() {
     /bin/echo "$*"
@@ -59,6 +61,7 @@ Usage:
   codex-proxies test [SSH_ALIAS ...]
   codex-proxies doctor [SSH_ALIAS ...]
   codex-proxies ensure
+  codex-proxies supervise
   codex-proxies pause
   codex-proxies resume
 
@@ -143,6 +146,7 @@ load_settings() {
             CONNECT_TIMEOUT) CONNECT_TIMEOUT="$value" ;;
             SERVER_ALIVE_INTERVAL) SERVER_ALIVE_INTERVAL="$value" ;;
             SERVER_ALIVE_COUNT_MAX) SERVER_ALIVE_COUNT_MAX="$value" ;;
+            RECOVERY_INTERVAL) RECOVERY_INTERVAL="$value" ;;
             *) die "unknown setting: $key" ;;
         esac
     done < "$SETTINGS_FILE"
@@ -154,6 +158,7 @@ load_settings() {
     validate_port CONNECT_TIMEOUT "$CONNECT_TIMEOUT"
     validate_port SERVER_ALIVE_INTERVAL "$SERVER_ALIVE_INTERVAL"
     validate_port SERVER_ALIVE_COUNT_MAX "$SERVER_ALIVE_COUNT_MAX"
+    validate_port RECOVERY_INTERVAL "$RECOVERY_INTERVAL"
 }
 
 prepare_state_dir() {
@@ -301,7 +306,9 @@ start_one() {
     socket=$(socket_for "$server")
 
     if is_running "$server"; then
-        say "$server: running"
+        if [ "${CODEX_PROXIES_QUIET_RUNNING:-0}" != "1" ]; then
+            say "$server: running"
+        fi
         return 0
     fi
 
@@ -582,6 +589,15 @@ local_proxy_agent_loaded() {
         "gui/$(/usr/bin/id -u)/$LOCAL_PROXY_SERVICE_LABEL" >/dev/null 2>&1
 }
 
+local_proxy_agent_running() {
+    "$LAUNCHCTL_BIN" print \
+        "gui/$(/usr/bin/id -u)/$LOCAL_PROXY_SERVICE_LABEL" 2>/dev/null | \
+        "$AWK_BIN" '
+            $1 == "state" && $2 == "=" && $3 == "running" { running = 1 }
+            END { exit(running ? 0 : 1) }
+        '
+}
+
 stop_managed_local_proxy() {
     if local_proxy_agent_loaded; then
         if [ -e "$LOCAL_PROXY_PLIST_PATH" ]; then
@@ -611,11 +627,48 @@ ensure_managed_local_proxy() {
             "gui/$(/usr/bin/id -u)" "$LOCAL_PROXY_PLIST_PATH"
         say "managed local proxy: enabled"
     fi
+
+    if ! local_proxy_agent_running; then
+        "$LAUNCHCTL_BIN" kickstart \
+            "gui/$(/usr/bin/id -u)/$LOCAL_PROXY_SERVICE_LABEL"
+        say "managed local proxy: started"
+    fi
 }
 
 restart_managed_local_proxy() {
     stop_managed_local_proxy
     ensure_managed_local_proxy
+}
+
+stop_supervisor() {
+    trap - HUP INT TERM
+
+    if [ -n "$SUPERVISOR_CHILD_PID" ]; then
+        kill -TERM "$SUPERVISOR_CHILD_PID" 2>/dev/null || true
+        wait "$SUPERVISOR_CHILD_PID" 2>/dev/null || true
+        SUPERVISOR_CHILD_PID=""
+    fi
+
+    exit 0
+}
+
+supervise_all() {
+    trap stop_supervisor HUP INT TERM
+    say "automatic recovery: supervising every $RECOVERY_INTERVAL seconds"
+
+    while :; do
+        CODEX_PROXIES_QUIET_RUNNING=1 "$0" ensure &
+        SUPERVISOR_CHILD_PID=$!
+        if ! wait "$SUPERVISOR_CHILD_PID"; then
+            warn "ensure failed; retrying in $RECOVERY_INTERVAL seconds"
+        fi
+        SUPERVISOR_CHILD_PID=""
+
+        /bin/sleep "$RECOVERY_INTERVAL" &
+        SUPERVISOR_CHILD_PID=$!
+        wait "$SUPERVISOR_CHILD_PID" 2>/dev/null || true
+        SUPERVISOR_CHILD_PID=""
+    done
 }
 
 pause_all() {
@@ -638,8 +691,9 @@ resume_all() {
 
     if ! "$LAUNCHCTL_BIN" print "gui/$(/usr/bin/id -u)/$SERVICE_LABEL" >/dev/null 2>&1; then
         "$LAUNCHCTL_BIN" bootstrap "gui/$(/usr/bin/id -u)" "$PLIST_PATH"
-        say "automatic recovery: enabled"
     fi
+    "$LAUNCHCTL_BIN" kickstart -k "gui/$(/usr/bin/id -u)/$SERVICE_LABEL"
+    say "automatic recovery: enabled"
 
     [ -n "$SERVER_LIST" ] || return 0
     run_for_targets start_one
@@ -654,6 +708,12 @@ main() {
     case "$action" in
         help|-h|--help)
             usage
+            return 0
+            ;;
+        supervise)
+            [ "$#" -eq 0 ] || die "supervise does not accept server arguments"
+            load_settings
+            supervise_all
             return 0
             ;;
     esac

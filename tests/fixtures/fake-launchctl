@@ -7,6 +7,10 @@ action="${1:-}"
 
 mkdir -p "$STATE_DIR"
 
+if [ -n "${FAKE_LAUNCHCTL_LOG:-}" ]; then
+    printf '%s\n' "$*" >> "$FAKE_LAUNCHCTL_LOG"
+fi
+
 state_name() {
     value="$1"
     name=${value##*/}

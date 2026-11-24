@@ -66,7 +66,11 @@ remote :17890 -> SSH -> existing local HTTP/CONNECT proxy :7890
 ## 进程和恢复模型
 
 - `io.github.codex-direct-http-proxy` LaunchAgent 保持内置代理存活。
-- `io.github.codex-ssh-proxy` LaunchAgent 每 60 秒执行一次 `ensure`。
+- `io.github.codex-ssh-proxy` LaunchAgent 保持一个前台 supervisor 存活；supervisor 每隔 `RECOVERY_INTERVAL` 秒（默认 60）启动一次独立的 `ensure`。
+- Supervisor 不长期占用操作锁，交互式的 `status`、`restart` 和 `doctor` 可以与它并存。
+- 该模型不依赖 GUI launchd 域的 `StartInterval` 调度；两个服务都使用 `KeepAlive`，安装和 `resume` 还会显式 kickstart。
+- 每轮 `ensure` 不只检查本地代理是否已加载，还检查其进程是否真正处于 running 状态；已加载但被 launchd 挂起时会主动启动。
+- 稳定状态的巡检保持静默，日志只保留 supervisor 启动、隧道重建和错误，避免长期运行时无界堆积重复状态行。
 - 每台服务器对应独立的 OpenSSH master。
 - Control Socket 位于 `/tmp/codex-proxies-<uid>/`，目录权限为 `0700`。
 - 原子目录锁会序列化管理操作；启动前会删除确认失效的陈旧 socket。
